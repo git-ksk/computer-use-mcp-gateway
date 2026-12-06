@@ -9,7 +9,7 @@ use computer_use_mcp_gateway::{
     v2_handoff_control::{LocalHandoffControlRequest, exchange_unix_handoff_control},
     v2_incident_brief::{build_incident_brief_read_only, render_incident_brief_text},
     v2_m0_execution::IndeterminateResolution,
-    v2_m1_keys::load_secret_text,
+    v2_m1_keys::{KeyMaterialError, load_secret_text},
     v2_maintenance::{
         audit_reconciliation_read_only, clear_managed_job_fail_closed_offline,
         compare_quarantined_request_read_only, inspect_auto_resolutions_read_only,
@@ -146,7 +146,7 @@ enum Command {
         #[arg(long)]
         request_file: PathBuf,
         #[arg(long, env = "CUMG_V2_AUDIT_FINGERPRINT_SECRET_FILE")]
-        fingerprint_secret_file: PathBuf,
+        fingerprint_secret_file: Option<PathBuf>,
     },
     /// Inspect the latest durable single-Mac upgrade transaction. This is read-only and never resumes maintenance.
     UpgradeStatus {
@@ -473,13 +473,28 @@ fn main() -> Result<()> {
                 .context("failed to load private candidate request file")?;
             let candidate_request = serde_json::from_str(&request_text)
                 .context("candidate request file must contain one JSON object")?;
-            let fingerprint_secret =
-                load_secret_text(&fingerprint_secret_file, MAX_AUDIT_FINGERPRINT_SECRET_BYTES)
-                    .context("failed to load audit fingerprint secret")?;
-            ensure!(
-                fingerprint_secret.len() >= MIN_AUDIT_FINGERPRINT_SECRET_BYTES,
-                "audit fingerprint secret must contain at least 32 bytes"
-            );
+            // An absent or removed key cannot establish candidate equality.
+            // Unsafe permissions, malformed keys and other I/O failures remain errors.
+            let fingerprint_secret = match fingerprint_secret_file {
+                None => String::new(),
+                Some(path) => match load_secret_text(&path, MAX_AUDIT_FINGERPRINT_SECRET_BYTES) {
+                    Ok(secret) => {
+                        ensure!(
+                            secret.len() >= MIN_AUDIT_FINGERPRINT_SECRET_BYTES,
+                            "audit fingerprint secret must contain at least 32 bytes"
+                        );
+                        secret
+                    }
+                    Err(KeyMaterialError::Io(error))
+                        if error.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        String::new()
+                    }
+                    Err(error) => {
+                        return Err(error).context("failed to load audit fingerprint secret");
+                    }
+                },
+            };
             let comparison = compare_quarantined_request_read_only(
                 &state_dir,
                 &operation_id,

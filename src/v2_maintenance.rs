@@ -991,6 +991,9 @@ pub fn compare_quarantined_request_read_only(
     else {
         return Ok(RequestComparisonReport::Unavailable);
     };
+    if fingerprint_secret.is_empty() {
+        return Ok(RequestComparisonReport::Unavailable);
+    }
     let candidate = match tool_name {
         "execute_process" => {
             let request = candidate_process_request(candidate_request)?;
@@ -2953,6 +2956,17 @@ mod tests {
             )
             .unwrap(),
             RequestComparisonReport::SameRequest
+        );
+        assert_eq!(
+            compare_quarantined_request_read_only(
+                &dir,
+                &operation_id,
+                "shell",
+                candidate.clone(),
+                b"",
+            )
+            .unwrap(),
+            RequestComparisonReport::Unavailable
         );
         let mut different = candidate.clone();
         different["timeout_ms"] = serde_json::json!(2001);
