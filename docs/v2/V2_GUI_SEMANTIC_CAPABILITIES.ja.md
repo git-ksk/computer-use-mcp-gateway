@@ -242,9 +242,27 @@ Context closeは新規northbound権限を直ちに失効させるが、cancelで
 過負荷・要求喪失・通信切断時はcleanup完了とみなさず、ACK確認時のみ
 backend_session_endedをtrueとする。semantic commandを再試行しない。
 
-別Context間およびnative/browser/provider間の状態変化、cleanup要求喪失・
-再接続時の扱い、全経路の決定的な競合・phase boundary Handoff・
-実機browser/transfer回帰試験は引き続き受入条件とする。
+## 端末内の共通観測失効
+
+共通northbound execute_command経路では既存DeviceCommandのread-only分類を再利用し、
+effectful commandのinbox挿入成功時に、Context有無に関わらず端末service全体の
+観測由来権限を保守的に廃棄する。scope expansionとprivate upload stagingは
+従来の局所lifecycleを維持する。別principal/Context/tabを含むnative ref、
+browser page/dialog/continuation refと未公開観測IDを失効させる。
+実行対象refは同一guard内で先に検証済み。挿入前拒否時は廃棄せず、挿入後の失敗でも
+復活しない。Context、browser target/tab locator、無関係な転送carrier、
+比較専用delta digestは保持し、要素操作には新しい観測が必要。
+追加provider呼出し・永続化は行わない。
+
+対象IDだけでは他画面に影響しないと証明できないため、この保守的な範囲を選ぶ。
+外部Human/application変化、直接Hub producer、共通execute_command外の
+managed-job/Playwright経路は今回の保証対象外。物理状態のtransactionではなく、
+既存provider検証・安全性fenceを維持する。Handoff authority transitionも含む
+共通境界の再確認、実機での再解析回数・lock/registry費用の測定を受入条件とする。
+速度のために機能別の失効処理や権限検証の緩和を追加しない。
+
+これらの残る境界、cleanup要求喪失・再接続時の扱い、全経路の決定的な競合・
+phase boundary Handoff・実機browser/transfer回帰試験は引き続き受入条件とする。
 
 ## 共通UI検証契約
 

@@ -1268,6 +1268,16 @@ impl NorthboundInteractionState {
         Ok(())
     }
 
+    fn retire_device_ui_observations(&mut self) {
+        self.refs.retire_native_observations();
+        self.browser_refs.retire_device_observations();
+        self.native_observations.clear();
+        self.browser_bindings.clear();
+        // Delta baselines are comparison-only, not action authority.
+        // Retaining their digests lets a subsequent full backend
+        // observation still be compacted even after an intervening action.
+    }
+
     fn record_native_inspection(&mut self, id: &InteractionContextId, operation_id: &str) {
         // Backend sessions may supersede earlier tokens even when an
         // inspection fails. Keep compact digests, not prior action authority.
@@ -3473,26 +3483,34 @@ impl V2NorthboundMcp {
         if context.ct.is_cancelled() {
             return Err(operation_cancelled_error());
         }
-        let pending = if let Some(binding) = interaction_binding {
+        let retire_ui = command.retires_device_ui_observations();
+        let pending = if interaction_binding.is_some() || retire_ui {
             let mut state = self.interactions.lock().await;
-            let now_ms = unix_time_ms()
-                .map_err(|_| McpError::internal_error("System clock unavailable", None))?;
-            state.validate_inbox_binding(principal, binding, now_ms)?;
-            match (
-                native_ref.as_ref(),
-                command_scoped_ui_element_ref_mut(&mut command),
-            ) {
-                (Some(proof), Some((target, resolved))) if target == proof.target => {
-                    state.check_native_ref(binding, proof, resolved)?;
+            if let Some(binding) = interaction_binding {
+                let now_ms = unix_time_ms()
+                    .map_err(|_| McpError::internal_error("System clock unavailable", None))?;
+                state.validate_inbox_binding(principal, binding, now_ms)?;
+                match (
+                    native_ref.as_ref(),
+                    command_scoped_ui_element_ref_mut(&mut command),
+                ) {
+                    (Some(proof), Some((target, resolved))) if target == proof.target => {
+                        state.check_native_ref(binding, proof, resolved)?;
+                    }
+                    (None, None) => {}
+                    _ => return Err(stale_native_ref_error()),
                 }
-                (None, None) => {}
-                _ => return Err(stale_native_ref_error()),
+            } else if native_ref.is_some()
+                || browser_proof.is_some()
+                || command.interaction_context_id().is_some()
+            {
+                return Err(stale_context_error());
             }
             let browser = match (browser_proof, &command) {
                 (Some(proof), DeviceCommand::Browser { command: finalized }) => {
                     let prepared = Self::resolve_browser_call(
                         &state,
-                        binding.clone(),
+                        interaction_binding.ok_or_else(stale_context_error)?.clone(),
                         &proof.tool_name,
                         proof.arguments,
                     )?;
@@ -3515,33 +3533,48 @@ impl V2NorthboundMcp {
                 .as_ref()
                 .filter(|admission| admission.verification_local_to_agent)
                 .map(|admission| admission.binding.remote_authority());
+            let expected_session = interaction_binding
+                .map(|binding| (binding.device_generation, binding.capability_revision))
+                .or_else(|| {
+                    handoff.as_ref().map(|admission| {
+                        (
+                            admission.binding.generation,
+                            admission.binding.capability_revision,
+                        )
+                    })
+                });
             let pending = self
                 .hub
-                .try_start_contextual_command(
+                .try_start_guarded_command(
                     owner.clone(),
                     operation_id.clone(),
                     command,
                     metadata,
-                    (binding.device_generation, binding.capability_revision),
+                    expected_session,
                     remote_handoff,
                 )
                 .await;
             if pending.is_ok() {
+                if retire_ui {
+                    state.retire_device_ui_observations();
+                }
                 if let Some(prepared) = browser {
                     state.record_browser_inbox(prepared, &operation_id);
                 }
-                if inspection {
-                    state.record_native_inspection(&binding.id, &operation_id);
-                }
-                if expansion {
-                    // Lost response cannot reopen the old scope. Explicit
-                    // close/reopen is required if expansion cannot settle.
-                    state.expanding_scope.insert(binding.id.clone());
-                    state.refs.invalidate_window_refs(&binding.id);
-                    state.native_observations.remove(&binding.id);
-                    state.browser_bindings.remove(&binding.id);
-                    state.browser_refs.invalidate_context(binding.id.as_str());
-                    state.delta_baselines.remove(&binding.id);
+                if let Some(binding) = interaction_binding {
+                    if inspection {
+                        state.record_native_inspection(&binding.id, &operation_id);
+                    }
+                    if expansion {
+                        // Lost response cannot reopen the old scope. Explicit
+                        // close/reopen is required if expansion cannot settle.
+                        state.expanding_scope.insert(binding.id.clone());
+                        state.refs.invalidate_window_refs(&binding.id);
+                        state.native_observations.remove(&binding.id);
+                        state.browser_bindings.remove(&binding.id);
+                        state.browser_refs.invalidate_context(binding.id.as_str());
+                        state.delta_baselines.remove(&binding.id);
+                    }
                 }
             }
             pending
@@ -10868,6 +10901,184 @@ mod tests {
         );
         assert!(V2NorthboundMcp::publicize_browser_result(&mut state, bind, wrong_window).is_err());
         assert!(state.browser_refs.is_empty());
+    }
+
+    #[test]
+    fn device_mutation_retires_native_and_browser_authority_without_dropping_carriers() {
+        let principal = AuthenticatedClientPrincipal::new("https://auth.example", "alice").unwrap();
+        let other = AuthenticatedClientPrincipal::new("https://auth.example", "bob").unwrap();
+        let mut state = NorthboundInteractionState::new();
+        let native = state.contexts.open(&principal, "device", 1, 2, 1).unwrap();
+        let browser = state.contexts.open(&other, "device", 1, 2, 1).unwrap();
+        state.record_native_inspection(&native.id, "native-observation");
+        let native_ref = state
+            .refs
+            .mint_window_batch(
+                &native,
+                (42, 9),
+                &[(ScopedRefKind::Element, "fixture-element")],
+                &[],
+            )
+            .unwrap()
+            .remove(0);
+        let target = state
+            .browser_refs
+            .mint_target(&browser, "fixture-target")
+            .unwrap();
+        let tab = state
+            .browser_refs
+            .mint_tab(&browser, &target, "fixture-tab")
+            .unwrap();
+        let other_tab = state
+            .browser_refs
+            .mint_tab(&browser, &target, "fixture-other-tab")
+            .unwrap();
+        state
+            .browser_bindings
+            .insert(browser.id.clone(), "bind".into());
+        use crate::v2_browser_refs::BrowserTabInboxKind;
+        state
+            .browser_refs
+            .record_tab_inbox(
+                &browser,
+                &target,
+                &tab,
+                "browser-observation",
+                BrowserTabInboxKind::DocumentObservation,
+            )
+            .unwrap();
+        let snapshot = state
+            .browser_refs
+            .begin_snapshot(&browser, &target, &tab, "fixture-snapshot")
+            .unwrap();
+        let element = state
+            .browser_refs
+            .mint_action_element(
+                &browser,
+                &target,
+                &tab,
+                &snapshot,
+                "fixture-action",
+                &[BrowserAction::Click],
+            )
+            .unwrap();
+        let continuation = state
+            .browser_refs
+            .mint_continuation(&browser, &target, &tab, &snapshot, "fixture-continuation")
+            .unwrap();
+        let dialog = state
+            .browser_refs
+            .mint_dialog(&browser, &target, &tab, "fixture-dialog")
+            .unwrap();
+        let other_snapshot = state
+            .browser_refs
+            .begin_snapshot(&browser, &target, &other_tab, "fixture-other-snapshot")
+            .unwrap();
+        let other_element = state
+            .browser_refs
+            .mint_action_element(
+                &browser,
+                &target,
+                &other_tab,
+                &other_snapshot,
+                "fixture-other-action",
+                &[BrowserAction::Click],
+            )
+            .unwrap();
+        let file = state
+            .refs
+            .mint(&browser, ScopedRefKind::UploadFile, "fixture-file")
+            .unwrap();
+        state.delta_baselines.insert(
+            native.id.clone(),
+            WindowDeltaBaseline {
+                target: (42, 9),
+                bounds: (20, 5),
+                complete: true,
+                digests: vec![],
+                snapshot_ref: "comparison-only".into(),
+            },
+        );
+        let proof = NativeRefProof {
+            public_ref: native_ref,
+            target: (42, 9),
+        };
+        assert!(
+            state
+                .check_native_ref(&native, &proof, "fixture-element")
+                .is_ok()
+        );
+        assert!(
+            state
+                .browser_refs
+                .resolve_action(&browser, &target, &tab, &element, BrowserAction::Click)
+                .is_ok()
+        );
+        // Device observations are invalidated at acceptance, not when a
+        // potentially ambiguous provider result returns.
+        state.retire_device_ui_observations();
+        assert!(
+            state
+                .check_native_ref(&native, &proof, "fixture-element")
+                .is_err()
+        );
+        assert!(
+            state
+                .require_latest_native_inspection(&native.id, "native-observation")
+                .is_err()
+        );
+        assert!(
+            state
+                .browser_refs
+                .require_latest_tab_inbox(&browser, &target, &tab, "browser-observation")
+                .is_err()
+        );
+        assert!(state.browser_bindings.is_empty());
+        assert!(
+            state
+                .browser_refs
+                .resolve_action(&browser, &target, &tab, &element, BrowserAction::Click)
+                .is_err()
+        );
+        assert!(
+            state
+                .browser_refs
+                .resolve_action(
+                    &browser,
+                    &target,
+                    &other_tab,
+                    &other_element,
+                    BrowserAction::Click
+                )
+                .is_err()
+        );
+        assert!(
+            state
+                .browser_refs
+                .resolve_continuation(&browser, &target, &tab, &continuation)
+                .is_err()
+        );
+        assert!(
+            state
+                .browser_refs
+                .resolve_dialog(&browser, &target, &tab, &dialog)
+                .is_err()
+        );
+        assert!(
+            state
+                .browser_refs
+                .resolve_target_tab(&browser, &target, &tab)
+                .is_ok()
+        );
+        assert!(
+            state
+                .refs
+                .resolve(&file, &browser, ScopedRefKind::UploadFile)
+                .is_ok()
+        );
+        assert!(state.delta_baselines.contains_key(&native.id));
+        assert!(state.validate_inbox_binding(&principal, &native, 2).is_ok());
+        assert!(state.validate_inbox_binding(&other, &browser, 2).is_ok());
     }
 
     #[test]

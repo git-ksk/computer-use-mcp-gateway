@@ -488,6 +488,18 @@ impl BrowserRefRegistry {
         Ok(())
     }
 
+    /// Retire observation-derived authority across this device service.
+    /// Target/tab bindings still require exact backend revalidation; they
+    /// are locators, not proof of the current page or dialog.
+    pub(crate) fn retire_device_observations(&mut self) {
+        self.refs.retain(|_, reference| {
+            !reference.kind.snapshot_bound() && reference.kind != BrowserRefKind::Dialog
+        });
+        for reference in self.refs.values_mut() {
+            reference.latest_inbox_operation = None;
+        }
+    }
+
     /// Navigation changes document identity. A caller must inspect again before
     /// another ref-targeted action on this tab.
     pub fn invalidate_tab_document(

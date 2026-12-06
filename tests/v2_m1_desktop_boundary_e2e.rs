@@ -1518,6 +1518,14 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
     let patch = payload(both("inspect_window", json!({"context_id":ctx,"process_id":101,
         "window_id":88,"include_screenshot":false,"delta":{"base_snapshot_ref":full["snapshot_ref"]}})).await?)?;
     assert_eq!(patch["type"], "window_snapshot_delta");
+    let parallel = payload(
+        both(
+            "inspect_window",
+            json!({"open_context":true,
+        "process_id":101,"window_id":77,"include_screenshot":false}),
+        )
+        .await?,
+    )?;
     let click = payload(
         both(
             "click",
@@ -1528,6 +1536,24 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
     )?;
     assert_eq!(click["type"], "pointer_click_completed");
     assert_eq!(count(), 10);
+    for args in [
+        json!({"context_id":ctx,"process_id":101,"window_id":88,"element_ref":patch["element_refs"][1]}),
+        json!({"context_id":parallel["context_id"],"process_id":101,"window_id":77,"element_ref":parallel["elements"][1]["element_ref"]}),
+    ] {
+        let refused = both("click", args).await?;
+        assert!(refused.to_string().contains("ui_element_ref_stale"));
+    }
+    assert_eq!(count(), 10);
+    let after_action = payload(both("inspect_window",json!({"context_id":ctx,"process_id":101,
+        "window_id":88,"include_screenshot":false,"delta":{"base_snapshot_ref":patch["snapshot_ref"]}})).await?)?;
+    assert_eq!(after_action["type"], "window_snapshot_delta");
+    payload(
+        both(
+            "close_interaction_context",
+            json!({"context_id":parallel["context_id"]}),
+        )
+        .await?,
+    )?;
     // An ambiguous action must never start post verification.
     let ambiguous_id = handle.new_operation_id();
     let ambiguous = both(

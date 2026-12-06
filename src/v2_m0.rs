@@ -967,6 +967,17 @@ impl DeviceCommand {
     /// desktop state. This classification is shared by the Agent execution-safety
     /// boundary and northbound accounting so post-dispatch failures cannot be
     /// interpreted differently at different layers.
+    /// Conservative northbound observation fence. Scope and private file
+    /// staging only change authority/storage for the owning context.
+    /// All other effectful commands may change UI indirectly.
+    pub(crate) fn retires_device_ui_observations(&self) -> bool {
+        !self.is_read_only()
+            && !matches!(
+                self,
+                Self::ExpandInteractionScope { .. } | Self::StageBrowserUploadFile { .. }
+            )
+    }
+
     pub fn is_read_only(&self) -> bool {
         matches!(
             self,

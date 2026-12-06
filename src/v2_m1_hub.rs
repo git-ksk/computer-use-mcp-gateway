@@ -3970,26 +3970,29 @@ impl HubHandle {
 
     /// Insert into the ordinary inbox without waiting for queue capacity
     /// while the northbound lifecycle guard is held.
-    pub(crate) async fn try_start_contextual_command(
+    pub(crate) async fn try_start_guarded_command(
         &self,
         owner: OperationOwner,
         operation_id: String,
         command: DeviceCommand,
         metadata: OperationAdmissionMetadata,
-        expected_session: (u64, u64),
+        expected_session: Option<(u64, u64)>,
         handoff: Option<RemoteHandoffAuthority>,
     ) -> Result<HubPendingCommand, HubCommandError> {
-        let fence = match handoff {
-            Some(authority)
-                if (authority.generation, authority.capability_revision) == expected_session =>
+        let fence = match (handoff, expected_session) {
+            (Some(authority), expected)
+                if expected.is_none_or(|session| {
+                    (authority.generation, authority.capability_revision) == session
+                }) =>
             {
                 CommandSessionFence::Handoff(authority)
             }
-            Some(_) => return Err(HubCommandError::SessionSuperseded),
-            None => CommandSessionFence::Session {
-                generation: expected_session.0,
-                capability_revision: expected_session.1,
+            (Some(_), _) => return Err(HubCommandError::SessionSuperseded),
+            (None, Some((generation, capability_revision))) => CommandSessionFence::Session {
+                generation,
+                capability_revision,
             },
+            (None, None) => CommandSessionFence::None,
         };
         self.start_command_as_with_id_and_metadata_inner(
             owner,
@@ -5248,12 +5251,12 @@ mod tests {
         }
 
         let submit = |expected_session| {
-            handle.try_start_contextual_command(
+            handle.try_start_guarded_command(
                 OperationOwner::local_hub(),
                 random_operation_id(),
                 DeviceCommand::ScreenGeometry,
                 OperationAdmissionMetadata::empty(),
-                expected_session,
+                Some(expected_session),
                 None,
             )
         };

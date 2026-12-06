@@ -578,6 +578,14 @@ impl ScopedBackendRefRegistry {
         self.resolve_bound(public_ref, context, expected_kind, Some(target))
     }
 
+    /// This registry belongs to one northbound device service. A device
+    /// mutation may affect windows owned by other contexts; carrier refs
+    /// do not convey UI observation authority and must remain untouched.
+    pub(crate) fn retire_native_observations(&mut self) {
+        self.refs
+            .retain(|_, reference| reference.window_target.is_none());
+    }
+
     /// Scope expansion retires all native refs, not just a compact baseline.
     pub fn invalidate_window_refs(&mut self, context_id: &InteractionContextId) {
         self.refs.retain(|_, reference| {
