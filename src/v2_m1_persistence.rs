@@ -300,7 +300,97 @@ pub struct CheckpointStore {
     prefix: String,
 }
 
+/// One bounded, process-owned reserve for Agent terminal checkpoint publication.
+/// On supported Unix platforms the allocated file is unlinked before allocation,
+/// so process exit reclaims it and no allocated reserve survives a crash.
+/// This is best-effort capacity, never a guarantee of successful publication.
+pub struct TerminalEvidenceReserve {
+    file: std::sync::Mutex<Option<File>>,
+}
+
+impl TerminalEvidenceReserve {
+    pub fn new(store: &CheckpointStore) -> Self {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let file = match store.allocate_terminal_reserve() {
+            Ok(file) => file,
+            Err(error) => {
+                tracing::warn!(
+                    error_code = error.safe_error_code(),
+                    "terminal evidence reserve unavailable"
+                );
+                None
+            }
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let file = {
+            let _ = store;
+            None
+        };
+        Self {
+            file: std::sync::Mutex::new(file),
+        }
+    }
+
+    /// Retry exactly the same persistence operation once, only for a proven
+    /// pre-publication storage-full error. Never retry a dispatched command.
+    pub fn persist<T>(
+        &self,
+        mut save: impl FnMut() -> Result<T, PersistenceError>,
+    ) -> Result<T, PersistenceError> {
+        match save() {
+            Err(error) if matches!(&error, PersistenceError::Io(io) if io.kind() == std::io::ErrorKind::StorageFull) =>
+            {
+                let released = self.file.lock().ok().and_then(|mut slot| slot.take());
+                if let Some(file) = released {
+                    drop(file);
+                    tracing::warn!(
+                        "terminal evidence reserve released; retrying checkpoint publication once"
+                    );
+                    save()
+                } else {
+                    Err(error)
+                }
+            }
+            result => result,
+        }
+    }
+}
+
 impl CheckpointStore {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn allocate_terminal_reserve(&self) -> Result<Option<File>, PersistenceError> {
+        use fs2::FileExt;
+        const RESERVE_BYTES: u64 = 2 * MAX_CHECKPOINT_BYTES;
+        const MIN_AVAILABLE_BYTES: u64 = 64 * MAX_CHECKPOINT_BYTES;
+        self.ensure_directory()?;
+        if fs2::available_space(&self.directory).map_err(PersistenceError::Io)?
+            < MIN_AVAILABLE_BYTES
+        {
+            tracing::warn!(
+                "terminal evidence reserve not allocated under existing storage pressure"
+            );
+            return Ok(None);
+        }
+        let (path, mut file) = self.create_pending_checkpoint()?;
+        // Unlink the empty inode before allocating. No persistent reserve name,
+        // no opportunity for a later process to delete a previous reserve.
+        fs::remove_file(path).map_err(PersistenceError::Io)?;
+        // APFS does not necessarily account preallocated sparse extents on an
+        // unlinked inode. Write bounded non-secret, non-compressible bytes and
+        // verify actual allocated blocks, rather than trusting logical length.
+        let mut block = vec![0_u8; 64 * 1024];
+        for _ in 0..(RESERVE_BYTES / block.len() as u64) {
+            OsRng.fill_bytes(&mut block);
+            file.write_all(&block).map_err(PersistenceError::Io)?;
+        }
+        file.sync_all().map_err(PersistenceError::Io)?;
+        if FileExt::allocated_size(&file).map_err(PersistenceError::Io)? < RESERVE_BYTES {
+            tracing::warn!("terminal evidence reserve allocation not verified");
+            return Ok(None);
+        }
+        Ok(Some(file))
+    }
+
     pub fn new(
         directory: impl Into<PathBuf>,
         prefix: impl Into<String>,
@@ -376,7 +466,10 @@ impl CheckpointStore {
                 Ok(()) => {
                     // The final name now refers to the already-complete, fsynced
                     // inode. Persist publication before any cleanup can happen.
-                    sync_directory(&self.directory)?;
+                    if sync_directory(&self.directory).is_err() {
+                        let _ = fs::remove_file(&pending_path);
+                        return Err(PersistenceError::PublicationUncertain);
+                    }
 
                     // The final link is already committed. Pending-file cleanup is
                     // best-effort because reporting a failure after commit would
@@ -384,7 +477,12 @@ impl CheckpointStore {
                     if fs::remove_file(&pending_path).is_ok() {
                         let _ = sync_directory(&self.directory);
                     }
-                    self.prune_old_checkpoints(MAX_RETAINED_CHECKPOINTS)?;
+                    if let Err(error) = self.prune_old_checkpoints(MAX_RETAINED_CHECKPOINTS) {
+                        tracing::warn!(
+                            error_code = error.safe_error_code(),
+                            "checkpoint committed; retention cleanup failed"
+                        );
+                    }
                     return Ok((path, payload_len));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -785,6 +883,77 @@ mod tests {
         (registry, identity, device_id)
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn terminal_reserve_retries_storage_full_once_without_replaying_operation() {
+        let directory = temp_directory("terminal-reserve");
+        let store = CheckpointStore::new(&directory, "agent").unwrap();
+        let reserve = TerminalEvidenceReserve::new(&store);
+        assert!(
+            reserve.file.lock().unwrap().is_some(),
+            "test filesystem must support real reserve allocation"
+        );
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+        store.save(&serde_json::json!({"version": 1})).unwrap();
+        let mut attempts = 0;
+        let value = serde_json::json!({"version": 2});
+        reserve
+            .persist(|| {
+                attempts += 1;
+                if attempts == 1 {
+                    store
+                        .save_with_size_inner(&value, |_| {
+                            Err(std::io::ErrorKind::StorageFull.into())
+                        })
+                        .map(|(path, _)| path)
+                } else {
+                    store.save(&value)
+                }
+            })
+            .unwrap();
+        assert_eq!(attempts, 2);
+        assert!(reserve.file.lock().unwrap().is_none());
+        assert_eq!(store.load_latest::<serde_json::Value>().unwrap(), value);
+        attempts = 0;
+        let result: Result<(), _> = reserve.persist(|| {
+            attempts += 1;
+            Err(PersistenceError::Io(std::io::ErrorKind::StorageFull.into()))
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn terminal_reserve_never_retries_uncertain_publication_or_other_errors() {
+        let directory = temp_directory("terminal-reserve-uncertain");
+        let store = CheckpointStore::new(&directory, "agent").unwrap();
+        let reserve = TerminalEvidenceReserve::new(&store);
+        assert!(reserve.file.lock().unwrap().is_some());
+        let mut attempts = 0;
+        let result: Result<(), _> = reserve.persist(|| {
+            attempts += 1;
+            Err(PersistenceError::PublicationUncertain)
+        });
+        assert!(matches!(
+            result,
+            Err(PersistenceError::PublicationUncertain)
+        ));
+        assert_eq!(attempts, 1);
+        assert!(reserve.file.lock().unwrap().is_some());
+        let result: Result<(), _> = reserve.persist(|| {
+            attempts += 1;
+            Err(PersistenceError::Io(
+                std::io::ErrorKind::PermissionDenied.into(),
+            ))
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, 2);
+        assert!(reserve.file.lock().unwrap().is_some());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn checkpoint_store_round_trips_latest_append_only_state() {
         let directory = temp_directory("checkpoint");
@@ -1050,6 +1219,72 @@ mod tests {
         }
         let (_, _, _, _, restored_evidence) = state.restore_with_terminal_evidence().unwrap();
         assert_eq!(restored_evidence, vec![evidence]);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn reserved_terminal_checkpoint_preserves_exact_shell_proof_and_replay_barrier() {
+        let directory = temp_directory("reserved-shell-proof");
+        let store = CheckpointStore::new(&directory, "agent").unwrap();
+        let reserve = TerminalEvidenceReserve::new(&store);
+        assert!(reserve.file.lock().unwrap().is_some());
+        let hub = HubIdentity::generate();
+        let trusted_hub = TrustedHubIdentity::new(hub.verifier());
+        let authority = GrantAuthority::generate();
+        let grants = GrantLedger::new(authority.verifier());
+        let mut execution = AgentExecutionGate::default();
+        let operation = OperationRef {
+            device_id: "dev-a".into(),
+            device_generation: 7,
+            operation_id: "op-reserved-shell-proof".into(),
+        };
+        execution.begin(operation.clone()).unwrap();
+        let dispatched =
+            AgentPersistentState::capture("dev-a", &trusted_hub, &grants, &execution).unwrap();
+        store.save(&dispatched).unwrap();
+        execution.finish(&operation.operation_id).unwrap();
+        let proof = AgentTerminalEvidence {
+            operation: operation.clone(),
+            capability_revision: 9,
+            capability: DeviceCapability::Shell,
+            dispatch_grant_id: "grant_reserved_shell_proof".into(),
+            terminal_state: crate::v2_m0_execution::HubOperationState::Completed,
+            evidence: ExecutionEvidence::VerifiedAgentResult,
+        };
+        let terminal = AgentPersistentState::capture_with_terminal_evidence(
+            "dev-a",
+            &trusted_hub,
+            &grants,
+            &execution,
+            std::slice::from_ref(&proof),
+        )
+        .unwrap();
+        let mut attempts = 0;
+        reserve
+            .persist(|| {
+                attempts += 1;
+                if attempts == 1 {
+                    store
+                        .save_with_size_inner(&terminal, |_| {
+                            Err(std::io::ErrorKind::StorageFull.into())
+                        })
+                        .map(|(path, _)| path)
+                } else {
+                    store.save(&terminal)
+                }
+            })
+            .unwrap();
+        assert_eq!(attempts, 2);
+        let restarted = CheckpointStore::new(&directory, "agent").unwrap();
+        let restored: AgentPersistentState = restarted.load_latest().unwrap();
+        let (_, _, _, mut restored_execution, restored_proof) =
+            restored.restore_with_terminal_evidence().unwrap();
+        assert_eq!(restored_proof, vec![proof]);
+        assert_eq!(
+            restored_execution.begin(operation),
+            Err(crate::v2_m0_execution::ExecutionError::OperationReplay)
+        );
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
