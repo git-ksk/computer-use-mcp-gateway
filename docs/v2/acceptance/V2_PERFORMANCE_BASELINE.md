@@ -1,0 +1,74 @@
+# V2 performance baseline (#432)
+
+[日本語版](V2_PERFORMANCE_BASELINE.ja.md)
+
+## Method
+
+Use the existing approved MCP route, an independent client, and read-only observations.
+Never run a request against the same device's MCP endpoint from inside its supervised
+Shell/Process lane. Do not bypass the proxy, use another principal to evade a rate limit,
+or alter production authorization, persistence, or overload controls for a benchmark.
+
+Example for the reviewed single-Mac local proxy (run from an independent local terminal):
+
+```sh
+python3 scripts/v2_perf_benchmark.py --url http://127.0.0.1:8103/mcp \
+  --profile proxy --tool get_screen_size --samples 30 --warmup 5
+```
+
+Use the same release, hardware, profile, interval, tool, workload and connection policy
+for before/after comparisons. The default 1.1-second idle interval is intended to stay
+below the default 60/min shared proxy peer limit in isolation; concurrent legitimate
+traffic can still consume that budget. Stop on the first refusal or failure, including
+HTTP 429; do not automatically retry. For remote measurements use the approved TLS
+endpoint and existing authorization. The optional Authorization header is supplied by
+the operator through the environment; never enter it in a command line or publish it.
+The script does not retrieve deployment credentials or follow redirects.
+
+The measured boundary is client HTTP request through full response-body receipt.
+Body bytes are not wire bytes. The connection mode is requested policy; the current
+harness counts actual connect attempts separately. HTTP timeout is a socket timeout,
+not a distributed operation deadline. Percentiles use nearest rank over successful
+responses; p95 requires >=30 successes and p99 >=100. Failed or stopped samples and
+warmup failures are distinct from a complete successful profile. A benchmark tool
+success is not evidence of a GUI workflow's intended result.
+
+## Initial real Mac observations (2026-12-06 JST)
+
+Installed release v0.9.0; release source dca63baa9a1d4a24fbfd7b47d3727bcde01ab546.
+MacOSMCP independent local invocation; existing Caddy loopback route (port 8103).
+Sequential requests, 5 warmup attempts per run, requested connection reuse.
+
+| Observation | Measured successes/attempts | p50 ms | p95 ms | p99 | Request/response body bytes |
+|---|---:|---:|---:|---|---:|
+| Screen geometry, initial unpaced | 30/30 | 157.840 | 169.919 | not measured | 8696 / 6506 |
+| Storage capacity, initial unpaced | 18/30 | 127.905 | insufficient | not measured | 8726 / 3956 |
+| Storage capacity, paced 1.1 s idle | 30/30 | 145.951 | 838.056 | not measured | 8726 / 6596 |
+
+The initial harness continued after failures. Hub logs at 08:36:45 UTC contained
+12 trusted-proxy peer rate-limit rejections, matching the failed storage run.
+This is consistent with the shared default 60/min peer budget, not proof of a
+storage backend fault. The harness now stops on the first failure and paces requests;
+the production rate limiter was not modified. The paced storage run succeeded,
+but tail latency remains above the provisional 200 ms goal.
+The [paced sample report](performance/v090-proxy-storage-capacity.json) predates
+the later connect-attempt counter, so actual connection reuse in that run is unknown.
+
+These are baseline observations only. Unpaced and paced samples are not matched
+before/after evidence. The earlier external ChatGPT samples in #432 were exploratory
+and do not isolate Tunnel overhead. No claim of 30% improvement is made.
+
+## Open measurement work
+
+- Capture matched paced screen and storage profiles for both connection policies.
+- Separate approved authenticated direct Hub/fixture, proxy, and external MCP paths;
+  distinguish HTTP client timing from model orchestration.
+- Extend the existing payload-free OpenTelemetry instrumentation for bounded per-stage
+  timing of admission/grants, queue/transport, durable evidence, backend and encoding.
+  Do not subtract timestamps from different clocks. Report unobservable tunnel/client
+  internals as unavailable.
+- Record resource usage and durable-state writes/checkpoint growth without exposing
+  contents or counting unrelated processes as Gateway work.
+- Compare disposable native click, input+verify and browser tasks with exact target
+  and action-result checks; report calls, bytes, success, latency, and refusal behavior.
+- Keep this issue open until the full matched candidate evaluation and regression gate.
