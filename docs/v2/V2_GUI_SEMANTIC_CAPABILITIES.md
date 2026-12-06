@@ -216,6 +216,51 @@ implicit retry or durability relaxation is introduced. The opt-in path
 reduces two MCP calls to one while retaining two separately admitted device
 operations. Physical-device latency and regression acceptance remain open.
 
+### Opt-in compact inspection deltas
+
+For text-only, unfiltered, exact-window contextual inspection, set
+`"include_screenshot": false, "delta": {}` to start a compact baseline.
+This also works with `open_context: true`. Keep the returned ordered element
+array, context ID, and snapshot ref. On the next inspection of the same
+window and bounds, send `"delta": {"base_snapshot_ref": "<last snapshot ref>"}`
+with the existing context ID. Omit the base (empty delta object) for a full
+resynchronization. Delta mode is not supported with a query or screenshot.
+
+The response is either an ordinary complete/partial `window_snapshot`
+(with `delta_status: "full"` and context metadata) or
+`window_snapshot_delta`. A patch names its exact base and new snapshot refs,
+has ordered `element_refs` and `parent_indices` arrays for **all** elements,
+and `changes` entries of `{index, element}` for changed rows. To reconstruct:
+check the base/context/target, replace the indexed rows, then replace every
+element's ref with the corresponding new ref and set its parent ref from
+the new ref array using the parent index (null means no visible parent).
+Indices are positions for reconstruction, never action authority.
+
+No patch is emitted for mismatched, missing, stale or foreign bases, changed
+window/bounds/count, incomplete snapshots, or when the encoded patch is not
+smaller than the full response. Use the full response as the new baseline.
+Each successful compact inspection atomically replaces the previous compact
+snapshot/element refs in that context, including unchanged rows. All prior
+compact refs are invalidated; ordinary inspection refs are not retired by
+this optimization. A failed allocation does not partially replace a batch.
+Do not assume any refs remain valid after another inspection, provider state
+change, or concurrent request; use the newest response and normal action
+validation. A lost response can be recovered by full read-only resync.
+
+The cache holds at most one baseline per context and 128 baselines per
+northbound service, with at most 512 keyed HMAC digests and corresponding
+opaque public refs per baseline (plus the snapshot ref). No raw UI text,
+images or provider tokens are added to this cache, and it is never persisted.
+It is removed on context close, expiry, generation/revision invalidation or
+scope expansion. At the cache limit, an additional baseline is refused;
+ordinary inspection is still available. The backend still performs a full
+inspection; compacting only reduces the northbound JSON payload.
+
+Isolated 12-element mock fixture evidence (UTF-8 JSON text, not HTTP/TLS
+wire bytes): full 2,972 bytes, unchanged 883 bytes (-70.3%), one changed row
+1,127 bytes (-62.1%). These are fixture-specific, not real-desktop
+performance or whole-workflow latency acceptance evidence.
+
 ## Scoped backend references
 
 Raw backend snapshot/element handles never become northbound action authority. `inspect_window`

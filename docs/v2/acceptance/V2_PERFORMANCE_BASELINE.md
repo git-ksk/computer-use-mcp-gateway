@@ -108,3 +108,16 @@ and absence of point attributes using the production instrument builder. It
 uses synthetic values in an isolated test provider, not the production Hub/
 Agent workload. Actual stage distributions and instrumentation overhead on an
 isolated candidate still require measurement.
+
+
+## Compact inspection fixture evidence
+
+The isolated Desktop boundary E2E for `inspect_window.delta` measured the
+serialized JSON text of a 12-element deterministic mock snapshot. Full:
+2,972 bytes; unchanged: 883 bytes (70.3% smaller); one changed row: 1,127
+bytes (62.1% smaller). The test reconstructs the ordered full semantic
+elements, rotates every public ref, rejects stale refs and verifies a
+fresh patch ref can be used. It falls back to full when the base is stale,
+the bounds/count differ, or a snapshot is incomplete. This is not a
+measurement of carrier bytes, physical UI, or backend work. Real-workload
+measurement and instrumentation overhead remain open.

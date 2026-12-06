@@ -401,6 +401,31 @@ impl ScopedBackendRefRegistry {
         context: &InteractionContextBinding,
         requested: &[(ScopedRefKind, &str)],
     ) -> Result<Vec<String>, ScopedRefError> {
+        self.mint_many_replacing(context, requested, &[])
+    }
+
+    /// Atomically replace an internally tracked snapshot batch, leaving all
+    /// other refs in this context untouched. The caller never supplies the
+    /// retirement list from the wire.
+    pub fn mint_many_replacing(
+        &mut self,
+        context: &InteractionContextBinding,
+        requested: &[(ScopedRefKind, &str)],
+        retired: &[String],
+    ) -> Result<Vec<String>, ScopedRefError> {
+        let mut retiring = std::collections::HashSet::new();
+        for id in retired {
+            if let Some(reference) = self.refs.get(id) {
+                if !matches!(
+                    reference.kind,
+                    ScopedRefKind::Snapshot | ScopedRefKind::Element
+                ) {
+                    return Err(ScopedRefError::KindMismatch);
+                }
+                self.resolve(id, context, reference.kind)?;
+                retiring.insert(id.as_str());
+            }
+        }
         if requested
             .iter()
             .any(|(_, raw)| raw.is_empty() || raw.len() > MAX_BACKEND_REF_BYTES)
@@ -412,7 +437,11 @@ impl ScopedBackendRefRegistry {
             .values()
             .filter(|reference| reference.context_id == context.id.as_str())
             .count();
-        if requested.len() > self.max_refs_per_context.saturating_sub(count) {
+        if requested.len()
+            > self
+                .max_refs_per_context
+                .saturating_sub(count.saturating_sub(retiring.len()))
+        {
             return Err(ScopedRefError::RefLimitExceeded);
         }
         let mut pending = HashMap::with_capacity(requested.len());
@@ -435,6 +464,9 @@ impl ScopedBackendRefRegistry {
                 },
             );
             public_refs.push(public_ref);
+        }
+        for id in retiring {
+            self.refs.remove(id);
         }
         self.refs.extend(pending);
         Ok(public_refs)
@@ -584,6 +616,62 @@ mod tests {
             max_lifetime_ms: 1_000,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn rotating_snapshot_batch_keeps_quota_and_other_refs() {
+        let mut manager =
+            InteractionContextManager::new(InteractionContextLimits::default()).unwrap();
+        let context = manager
+            .open(&principal("alice"), "device", 1, 1, 1)
+            .unwrap();
+        let other = manager.open(&principal("bob"), "device", 1, 1, 1).unwrap();
+        let mut refs = ScopedBackendRefRegistry::new(3).unwrap();
+        let keep = refs
+            .mint(&context, ScopedRefKind::Element, "legacy")
+            .unwrap();
+        let foreign = refs
+            .mint(&other, ScopedRefKind::Element, "foreign")
+            .unwrap();
+        let batch = [
+            (ScopedRefKind::Snapshot, "snapshot"),
+            (ScopedRefKind::Element, "element"),
+        ];
+        let mut current = refs.mint_many(&context, &batch).unwrap();
+        for _ in 0..20 {
+            let next = refs
+                .mint_many_replacing(&context, &batch, &current)
+                .unwrap();
+            assert!(
+                refs.resolve(&current[1], &context, ScopedRefKind::Element)
+                    .is_err()
+            );
+            assert_eq!(refs.len(), 4);
+            current = next;
+        }
+        assert!(
+            refs.mint_many_replacing(&context, &[(ScopedRefKind::Element, "")], &current)
+                .is_err()
+        );
+        assert!(
+            refs.mint_many_replacing(&context, &batch, std::slice::from_ref(&foreign))
+                .is_err()
+        );
+        assert_eq!(
+            refs.resolve(&current[1], &context, ScopedRefKind::Element)
+                .unwrap(),
+            "element"
+        );
+        assert_eq!(
+            refs.resolve(&keep, &context, ScopedRefKind::Element)
+                .unwrap(),
+            "legacy"
+        );
+        assert_eq!(
+            refs.resolve(&foreign, &other, ScopedRefKind::Element)
+                .unwrap(),
+            "foreign"
+        );
     }
 
     #[test]

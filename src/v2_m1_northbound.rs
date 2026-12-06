@@ -1134,10 +1134,42 @@ fn log_northbound_operation_requested(
     );
 }
 
+// At most one compact inspection baseline per context; no raw UI labels,
+// values, screenshots, provider tokens or persistent state in this cache.
+const MAX_DELTA_BASELINES: usize = 128;
+
+type WindowElementDigest = [u8; 32];
+
+struct WindowDeltaElements {
+    digests: Vec<WindowElementDigest>,
+    parent_indices: Vec<Option<usize>>,
+}
+
+struct WindowDeltaBaseline {
+    target: (u32, u64),
+    bounds: (u32, u32),
+    complete: bool,
+    digests: Vec<WindowElementDigest>,
+    public_refs: Vec<String>, // snapshot first, then each element in order
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WindowDeltaArgs {
+    base_snapshot_ref: Option<String>,
+}
+
+struct WindowDeltaRequest {
+    base_snapshot_ref: Option<String>,
+    bounds: (u32, u32),
+}
+
 struct NorthboundInteractionState {
     contexts: InteractionContextManager,
     refs: ScopedBackendRefRegistry,
     browser_refs: BrowserRefRegistry,
+    delta_baselines: std::collections::HashMap<InteractionContextId, WindowDeltaBaseline>,
+    delta_key: ring::hmac::Key,
 }
 
 impl NorthboundInteractionState {
@@ -1149,6 +1181,8 @@ impl NorthboundInteractionState {
                 .expect("static scoped-ref limit is valid"),
             browser_refs: BrowserRefRegistry::new(DEFAULT_MAX_BROWSER_REFS_PER_CONTEXT)
                 .expect("static browser-ref limit is valid"),
+            delta_baselines: std::collections::HashMap::new(),
+            delta_key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &rand::random::<[u8; 32]>()),
         }
     }
 
@@ -1186,6 +1220,7 @@ impl NorthboundInteractionState {
         for context_id in &expired {
             self.refs.invalidate_context(context_id);
             self.browser_refs.invalidate_context(context_id.as_str());
+            self.delta_baselines.remove(context_id);
         }
         expired
     }
@@ -1211,6 +1246,9 @@ impl NorthboundInteractionState {
             .invalidate_capability_revision(device_id, revision);
         self.browser_refs
             .invalidate_capability_revision(device_id, revision);
+        for context_id in &invalidated {
+            self.delta_baselines.remove(context_id);
+        }
         invalidated
     }
 }
@@ -1547,6 +1585,7 @@ impl V2NorthboundMcp {
         let created = self.create_interaction_context(principal).await?;
         let context_id = created.id.as_str().to_owned();
         let target = (args.process_id, args.window_id);
+        let delta = args.take_delta_request();
         args.context_id = Some(context_id.clone());
         let mut execution_failed = false;
         let result = async {
@@ -1563,9 +1602,14 @@ impl V2NorthboundMcp {
                 .inspect_err(|_| {
                     execution_failed = true;
                 })?;
-            let (snapshot, live) = self
-                .publicize_window_snapshot(principal, &binding, target, snapshot)
+            let (snapshot, live, compact) = self
+                .publicize_window_snapshot(principal, &binding, target, snapshot, delta)
                 .await?;
+            if let Some(compact) = compact {
+                return Ok(
+                    CallToolResult::success(vec![ContentBlock::text(compact.to_string())]).into(),
+                );
+            }
             window_snapshot_response(snapshot, Some(&live))
         }
         .await;
@@ -1603,6 +1647,7 @@ impl V2NorthboundMcp {
                 })?;
             state.refs.invalidate_context(&id);
             state.browser_refs.invalidate_context(id.as_str());
+            state.delta_baselines.remove(&id);
         }
         if let Some(coordinator) = self.handoff_coordinator.as_ref() {
             coordinator.invalidate_context(id.as_str());
@@ -1732,7 +1777,8 @@ impl V2NorthboundMcp {
         expected: &InteractionContextBinding,
         target: (u32, u64),
         result: DeviceResult,
-    ) -> Result<(DeviceResult, InteractionContextBinding), McpError> {
+        delta: Option<WindowDeltaRequest>,
+    ) -> Result<(DeviceResult, InteractionContextBinding, Option<Value>), McpError> {
         let DeviceResult::WindowSnapshot {
             snapshot_ref,
             process_id,
@@ -1776,6 +1822,34 @@ impl V2NorthboundMcp {
                     ));
                 }
             }
+            let WindowDeltaElements { digests, parent_indices } = if delta.is_some() {
+                if screenshot.is_some() || elements.len() > MAX_UI_ELEMENTS {
+                    return Err(semantic_refusal_error("Invalid compact snapshot", "window_snapshot_invalid"));
+                }
+                window_delta_digests(&state.delta_key, &elements)?
+            } else {
+                WindowDeltaElements { digests: Vec::new(), parent_indices: Vec::new() }
+            };
+            let previous = state.delta_baselines.get(&binding.id);
+            if delta.is_some() && previous.is_none() && state.delta_baselines.len() >= MAX_DELTA_BASELINES {
+                return Err(semantic_refusal_error("Compact snapshot cache is full; use ordinary inspection", "ui_ref_unavailable"));
+            }
+            let retired = if delta.is_some() {
+                previous.map(|base| base.public_refs.as_slice()).unwrap_or(&[])
+            } else { &[] };
+            let changed = delta.as_ref().and_then(|request| {
+                let base = previous?;
+                if request.base_snapshot_ref.as_deref() != base.public_refs.first().map(String::as_str)
+                    || request.base_snapshot_ref.is_none()
+                    || base.target != target || base.bounds != request.bounds
+                    || !base.complete || !elements_complete || base.digests.len() != digests.len()
+                {
+                    return None;
+                }
+                Some(base.digests.iter().zip(&digests).enumerate()
+                    .filter_map(|(index, (old, new))| (old != new).then_some(index))
+                    .collect::<Vec<_>>())
+            });
             let raw_refs: Vec<_> =
                 std::iter::once((ScopedRefKind::Snapshot, snapshot_ref.as_str()))
                     .chain(
@@ -1786,7 +1860,7 @@ impl V2NorthboundMcp {
                     .collect();
             let mut public_refs = state
                 .refs
-                .mint_many(&binding, &raw_refs)
+                .mint_many_replacing(&binding, &raw_refs, retired)
                 .map_err(|_| {
                     semantic_refusal_error(
                         "Scoped snapshot references could not be allocated",
@@ -1807,6 +1881,46 @@ impl V2NorthboundMcp {
                     .as_ref()
                     .and_then(|parent| remap.get(parent).cloned());
             }
+            let compact = delta.map(|request| {
+                let mut full = json!({
+                    "type": "window_snapshot",
+                    "snapshot_ref": public_snapshot,
+                    "process_id": process_id, "window_id": window_id,
+                    "elements": elements, "elements_complete": elements_complete,
+                    "screenshot": null, "delta_status": "full",
+                    "context_id": binding.id.as_str(), "scope": "window_scoped",
+                    "device_generation": binding.device_generation,
+                    "capability_revision": binding.capability_revision,
+                    "previous_delta_refs_invalidated": true,
+                });
+                if let Some(changed) = changed {
+                    let patch = json!({
+                        "type": "window_snapshot_delta",
+                        "base_snapshot_ref": request.base_snapshot_ref,
+                        "snapshot_ref": public_snapshot,
+                        "process_id": process_id, "window_id": window_id,
+                        "context_id": binding.id.as_str(),
+                        "device_generation": binding.device_generation,
+                        "capability_revision": binding.capability_revision,
+                        "elements_complete": true,
+                        "element_refs": elements.iter().map(|element| &element.element_ref).collect::<Vec<_>>(),
+                        "parent_indices": parent_indices,
+                        "changes": changed.iter().map(|&index| json!({"index":index, "element":elements[index]})).collect::<Vec<_>>(),
+                        "previous_delta_refs_invalidated": true,
+                    });
+                    // The exact encoded JSON payload must be smaller; no
+                    // assertion about HTTP/TLS bytes or provider-side work.
+                    if patch.to_string().len() < full.to_string().len() {
+                        full = patch;
+                    }
+                }
+                let public_refs = std::iter::once(public_snapshot.clone())
+                    .chain(elements.iter().map(|element| element.element_ref.clone())).collect();
+                state.delta_baselines.insert(binding.id.clone(), WindowDeltaBaseline {
+                    target, bounds: request.bounds, complete: elements_complete, digests, public_refs,
+                });
+                full
+            });
             Ok((
                 DeviceResult::WindowSnapshot {
                     snapshot_ref: public_snapshot,
@@ -1817,6 +1931,7 @@ impl V2NorthboundMcp {
                     screenshot,
                 },
                 binding,
+                compact,
             ))
         })
         .await
@@ -3855,6 +3970,7 @@ impl ServerHandler for V2NorthboundMcp {
         } else {
             None
         };
+        let mut delta_request = None;
         let mut recovery_target_override: Option<OperationRecoveryTarget> = None;
         let command_result: Result<DeviceCommand, McpError> = (|| match request.name.as_ref() {
             TOOL_LIST_APPS => Ok(DeviceCommand::ListApplications),
@@ -4120,8 +4236,9 @@ impl ServerHandler for V2NorthboundMcp {
                 })
             }
             TOOL_INSPECT_WINDOW => {
-                let args: InspectWindowArgs = parse_arguments(arguments)?;
+                let mut args: InspectWindowArgs = parse_arguments(arguments)?;
                 args.validate()?;
+                delta_request = args.take_delta_request();
                 Ok(args.into_command())
             }
             TOOL_VERIFY_UI_STATE => {
@@ -4408,9 +4525,15 @@ impl ServerHandler for V2NorthboundMcp {
             let binding = interaction_binding.as_ref().ok_or_else(|| {
                 McpError::internal_error("Contextual snapshot lost its interaction binding", None)
             })?;
-            (result, _) = self
-                .publicize_window_snapshot(&auth.principal, binding, target, result)
+            let (snapshot, _, compact) = self
+                .publicize_window_snapshot(&auth.principal, binding, target, result, delta_request)
                 .await?;
+            if let Some(compact) = compact {
+                return Ok(
+                    CallToolResult::success(vec![ContentBlock::text(compact.to_string())]).into(),
+                );
+            }
+            result = snapshot;
         }
         if let Some(context_id) = expand_context_id {
             let binding = interaction_binding.as_ref().ok_or_else(|| {
@@ -4421,9 +4544,8 @@ impl ServerHandler for V2NorthboundMcp {
             })?;
             let now_ms = unix_time_ms()
                 .map_err(|_| McpError::internal_error("System clock unavailable", None))?;
-            self.interactions
-                .lock()
-                .await
+            let mut state = self.interactions.lock().await;
+            state
                 .contexts
                 .expand_to_desktop_after_authorization(
                     &id,
@@ -4439,6 +4561,12 @@ impl ServerHandler for V2NorthboundMcp {
                         None,
                     )
                 })?;
+            if let Some(base) = state.delta_baselines.remove(&id) {
+                state
+                    .refs
+                    .mint_many_replacing(binding, &[], &base.public_refs)
+                    .map_err(scoped_ref_mint_error_to_mcp)?;
+            }
         }
         match result {
             DeviceResult::Screenshot {
@@ -4519,6 +4647,40 @@ impl ServerHandler for V2NorthboundMcp {
 
 /// Only normalized, already-authorized snapshots enter this projection.
 /// The opt-in contextual form adds metadata; the legacy result is unchanged.
+fn window_delta_digests(
+    key: &ring::hmac::Key,
+    elements: &[crate::v2_m0::UiElement],
+) -> Result<WindowDeltaElements, McpError> {
+    let positions: BTreeMap<_, _> = elements
+        .iter()
+        .enumerate()
+        .map(|(index, element)| (element.element_ref.as_str(), index))
+        .collect();
+    let mut digests = Vec::with_capacity(elements.len());
+    let mut parents = Vec::with_capacity(elements.len());
+    for element in elements {
+        let parent = element
+            .parent_ref
+            .as_deref()
+            .and_then(|raw| positions.get(raw).copied());
+        let mut canonical = element.clone();
+        canonical.element_ref.clear();
+        canonical.parent_ref = None;
+        let bytes = serde_json::to_vec(&(canonical, parent))
+            .map_err(|_| McpError::internal_error("Compact snapshot serialization failed", None))?;
+        let digest: [u8; 32] = ring::hmac::sign(key, &bytes)
+            .as_ref()
+            .try_into()
+            .expect("SHA256 HMAC has fixed 32-byte length");
+        digests.push(digest);
+        parents.push(parent);
+    }
+    Ok(WindowDeltaElements {
+        digests,
+        parent_indices: parents,
+    })
+}
+
 fn window_snapshot_response(
     result: DeviceResult,
     new_context: Option<&InteractionContextBinding>,
@@ -5859,11 +6021,12 @@ fn all_tools() -> Vec<Tool> {
         .with_annotations(ToolAnnotations::new().destructive(true).idempotent(false)),
         Tool::new(
             TOOL_INSPECT_WINDOW,
-            "Inspect one exact top-level window as a bounded backend-neutral UI element snapshot. Set open_context=true to create a fresh window-scoped context and return its ID with usable scoped refs (omit context_id). Set include_screenshot=false for text-only inspection.",
+            "Inspect one exact top-level window as a bounded backend-neutral UI element snapshot. Set open_context=true to create a fresh window-scoped context and return its ID with usable scoped refs (omit context_id). Set include_screenshot=false for text-only inspection. Optional delta object: {} starts a compact baseline, base_snapshot_ref requests a smaller positional patch with entirely fresh refs or a full resync. No query or screenshot in delta mode.",
             object_schema(
                 vec![
                     ("context_id", interaction_context_id_schema()),
                     ("open_context", boolean_schema()),
+                    ("delta", json!({"type":"object","properties":{"base_snapshot_ref":scoped_ref_schema()},"additionalProperties":false})),
                     ("process_id", positive_integer_schema()),
                     ("window_id", positive_integer_schema()),
                     ("query", bounded_ui_query_schema()),
@@ -6545,6 +6708,7 @@ struct LaunchApplicationArgs {
 #[serde(deny_unknown_fields)]
 struct InspectWindowArgs {
     context_id: Option<String>,
+    delta: Option<WindowDeltaArgs>,
     #[serde(default)]
     open_context: bool,
     process_id: u32,
@@ -6567,6 +6731,25 @@ impl InspectWindowArgs {
                 None,
             ));
         }
+        if let Some(delta) = &self.delta {
+            if (!self.open_context && self.context_id.is_none())
+                || self.include_screenshot
+                || self.query.is_some()
+                || (self.open_context && delta.base_snapshot_ref.is_some())
+                || delta.base_snapshot_ref.as_ref().is_some_and(|value| {
+                    value.len() != 36
+                        || !value.starts_with("ref_")
+                        || !value[4..]
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                })
+            {
+                return Err(McpError::invalid_params(
+                    "delta requires a text-only unfiltered contextual inspection and a valid optional base_snapshot_ref",
+                    None,
+                ));
+            }
+        }
         if self
             .query
             .as_ref()
@@ -6582,6 +6765,13 @@ impl InspectWindowArgs {
             ));
         }
         Ok(())
+    }
+
+    fn take_delta_request(&mut self) -> Option<WindowDeltaRequest> {
+        self.delta.take().map(|args| WindowDeltaRequest {
+            base_snapshot_ref: args.base_snapshot_ref,
+            bounds: (self.max_elements, self.max_depth),
+        })
     }
 
     fn into_command(self) -> DeviceCommand {
@@ -10249,6 +10439,11 @@ mod tests {
             json!({"process_id": 101, "window_id": 0, "open_context": true}),
             json!({"process_id": 101, "window_id": 77, "open_context": true, "max_elements": 0}),
             json!({"process_id": 101, "window_id": 77, "open_context": true, "max_depth": 65}),
+            json!({"process_id": 101, "window_id": 77, "delta": {}, "include_screenshot": false}),
+            json!({"process_id": 101, "window_id": 77, "open_context": true, "delta": {}}),
+            json!({"process_id": 101, "window_id": 77, "open_context": true, "delta": {}, "query":"button", "include_screenshot": false}),
+            json!({"process_id": 101, "window_id": 77, "open_context": true, "delta": {"base_snapshot_ref":"ref_0123456789abcdef0123456789abcdef"}, "include_screenshot": false}),
+            json!({"process_id": 101, "window_id": 77, "context_id":"ctx_0123456789abcdef0123456789abcdef", "delta": {"base_snapshot_ref":"ref_invalid"}, "include_screenshot": false}),
         ] {
             assert!(parse(invalid).unwrap().validate().is_err());
         }

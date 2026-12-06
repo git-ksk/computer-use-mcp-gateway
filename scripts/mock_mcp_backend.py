@@ -31,6 +31,7 @@ VERIFY_MARKER: str | None = None
 ACTION_VERIFY_LOG: str | None = None
 FAIL_VERIFY_WINDOW_ID: int | None = None
 FAIL_ACTION_WINDOW_ID: int | None = None
+DELTA_STATE_FILE: str | None = None
 ENDED_SESSIONS: set[str] = set()
 
 
@@ -47,6 +48,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--action-verify-log")
     parser.add_argument("--fail-verify-window-id", type=int)
     parser.add_argument("--fail-action-window-id", type=int)
+    parser.add_argument("--delta-state-file")
     return parser.parse_args()
 
 
@@ -427,6 +429,24 @@ def handle_request(message: dict) -> None:
                     },
                 ],
             }
+            if DELTA_STATE_FILE and arguments.get("window_id") == 88:
+                mode = Path(DELTA_STATE_FILE).read_text(encoding="utf-8").strip()
+                for i in range(2, 13 if mode == "extra" else 12):
+                    structured["elements"].append({
+                        "depth": 1, "element_index": i,
+                        "element_token": f"sfixture1:{i}", "parent_index": 0,
+                        "role": "AXButton", "label": f"Fixture item {i}",
+                        "enabled": True, "selected": False,
+                    })
+                if mode == "changed":
+                    structured["elements"][2]["label"] = "Updated fixture item"
+                if mode == "incomplete":
+                    structured["elements_complete"] = False
+                # Honor the requested bound and model an incomplete result.
+                max_elements = arguments.get("max_elements", 512)
+                if len(structured["elements"]) > max_elements:
+                    structured["elements"] = structured["elements"][:max_elements]
+                    structured["elements_complete"] = False
             if arguments.get("include_screenshot", True):
                 content.append({"type": "image", "data": "iVBORw0KGgoAAAANSUhEUgAAAOYAAAGY", "mimeType": "image/png"})
                 structured.update({"screenshot_width": 230, "screenshot_height": 408, "screenshot_mime_type": "image/png"})
@@ -639,7 +659,7 @@ def handle_notification(message: dict) -> None:
 def main() -> None:
     global CALL_MARKER, CANCEL_MARKER, ARGS_MARKER, SLOW_LIST_APPS, SLOW_TYPE_TEXT
     global FAIL_START_SESSION, FAIL_INSPECT_WINDOW_ID, VERIFY_MARKER
-    global ACTION_VERIFY_LOG, FAIL_VERIFY_WINDOW_ID, FAIL_ACTION_WINDOW_ID
+    global ACTION_VERIFY_LOG, FAIL_VERIFY_WINDOW_ID, FAIL_ACTION_WINDOW_ID, DELTA_STATE_FILE
     args = parse_args()
     CALL_MARKER = args.call_marker
     CANCEL_MARKER = args.cancel_marker
@@ -652,6 +672,7 @@ def main() -> None:
     ACTION_VERIFY_LOG = args.action_verify_log
     FAIL_VERIFY_WINDOW_ID = args.fail_verify_window_id
     FAIL_ACTION_WINDOW_ID = args.fail_action_window_id
+    DELTA_STATE_FILE = args.delta_state_file
 
     for line in sys.stdin:
         line = line.strip()

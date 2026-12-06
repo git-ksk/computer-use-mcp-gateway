@@ -161,6 +161,37 @@ MCP呼出しは2回から1回になるが、端末操作は別々に認可され
 排他的transactionではなく、他の認可済み操作や人の操作が介在し得る。
 観測した状態は操作との因果関係の証明ではない。実機性能比較と回帰受入は残作業。
 
+## UI差分取得（オプトイン）
+
+正確なwindow-scoped Contextのテキストのみ・queryなしの解析で、
+`include_screenshot: false, delta: {}` を指定して基準snapshotを作る。
+`open_context: true` とも併用できる。次の同一対象・同一boundsの解析は
+既存context IDと `delta: {"base_snapshot_ref": "<直近snapshot ref>"}`
+を指定する。空のdelta objectで完全再同期できる。
+
+応答は `window_snapshot`（`delta_status: "full"` とContext情報付き）か
+`window_snapshot_delta`。差分は基準・新snapshot ref、全要素の新しい
+`element_refs`、`parent_indices`、変更行 `changes`（index/element）を返す。
+クライアントは基準・対象を照合し、変更行を置換後、全要素のrefを新refに
+置換し、parent indexから新しいparent refを復元する（nullは親なし）。
+indexは配列復元用であり操作権限ではない。
+
+基準不一致・欠落・期限切れ・別Context、対象/取得bounds/要素数の変更、
+不完全なsnapshot、差分が完全応答より小さくない場合は完全取得に戻る。
+成功時に直前のcompact snapshotの全refを原子的に置換し、未変更要素も
+新refを使う。通常解析のrefはこの最適化で廃棄しない。並行要求・providerの
+状態変化ではrefが失効し得るため、最新応答と既存の操作時検証を使用する。
+応答喪失時は読取専用の完全再同期を行う。
+
+キャッシュは1 Contextにつき1基準、northbound service全体128基準まで。
+各基準は最大512要素の鍵付きHMAC digestとopaque ref（snapshot refを含む）
+のみを保持し、raw UI文字列・画像・provider tokenを追加保持せず永続化もしない。
+Context close/expiry/generation/revision失効/scope expansionで削除。
+上限時は追加基準を拒否するが通常解析は利用可能。backend側は全取得のまま。
+
+模擬12要素のJSON本文実測：完全2,972 bytes、変更なし883 bytes（70.3%減）、
+1要素変更1,127 bytes（62.1%減）。HTTP/TLS通信量や実機全体遅延の実測ではない。
+
 ## Backend-neutral UI と coordinate model
 
 `InspectWindow` は AX/UIA/AT-SPI tree をそのまま転送しません。adapter は backend field を `UiRect`、`WindowInfo`、`UiElement`、semantic `UiRole` など bounded CUMG data に縮約します。unknown provider-specific role は backend vocabulary を外に漏らさず `other` に normalize します。

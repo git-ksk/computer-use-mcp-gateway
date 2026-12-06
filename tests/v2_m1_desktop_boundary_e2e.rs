@@ -639,6 +639,8 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
     std::fs::set_permissions(&hub_state, std::fs::Permissions::from_mode(0o700))?;
     std::fs::set_permissions(&agent_state, std::fs::Permissions::from_mode(0o700))?;
     let action_log = state_root.join("action-verify.jsonl");
+    let delta_state = state_root.join("delta-state");
+    std::fs::write(&delta_state, "initial")?;
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/mock_mcp_backend.py");
 
     let CertifiedKey { cert, signing_key } = generate_simple_self_signed(vec!["localhost".into()])?;
@@ -712,6 +714,8 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
                     "98".into(),
                     "--fail-action-window-id".into(),
                     "96".into(),
+                    "--delta-state-file".into(),
+                    delta_state.to_string_lossy().into_owned(),
                 ],
                 backend_version: "1.0.0".into(),
                 platform: "test".into(),
@@ -1093,6 +1097,140 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
         )
         .await?,
     )?;
+    // Delta is opt-in, positional, text-only and bound to the live context.
+    let baseline = payload(both("inspect_window", json!({
+        "open_context":true,"process_id":101,"window_id":88,"include_screenshot":false,"delta":{}
+    })).await?)?;
+    let delta_ctx = &baseline["context_id"];
+    assert_eq!(baseline["type"], "window_snapshot");
+    assert_eq!(baseline["delta_status"], "full");
+    let inspect = |base: Value| {
+        both(
+            "inspect_window",
+            json!({
+                "context_id":delta_ctx,"process_id":101,"window_id":88,"include_screenshot":false,
+                "delta":{"base_snapshot_ref":base}
+            }),
+        )
+    };
+    let unchanged = payload(inspect(baseline["snapshot_ref"].clone()).await?)?;
+    assert_eq!(unchanged["type"], "window_snapshot_delta");
+    assert_eq!(unchanged["changes"], json!([]));
+    assert_ne!(
+        unchanged["element_refs"][1],
+        baseline["elements"][1]["element_ref"]
+    );
+    assert!(unchanged.to_string().len() < baseline.to_string().len());
+    println!(
+        "compact fixture bytes: full={} unchanged={}",
+        baseline.to_string().len(),
+        unchanged.to_string().len()
+    );
+    let stale_ref = both(
+        "click",
+        json!({"context_id":delta_ctx,"process_id":101,"window_id":88,
+        "element_ref":baseline["elements"][1]["element_ref"]}),
+    )
+    .await?;
+    assert!(stale_ref.to_string().contains("ui_element_ref_stale"));
+    assert_eq!(count(), 0);
+    std::fs::write(&delta_state, "changed")?;
+    let changed = payload(inspect(unchanged["snapshot_ref"].clone()).await?)?;
+    assert_eq!(changed["type"], "window_snapshot_delta");
+    assert_eq!(changed["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(changed["changes"][0]["index"], 2);
+    assert_eq!(
+        changed["changes"][0]["element"]["label"],
+        "Updated fixture item"
+    );
+    println!(
+        "compact fixture bytes: one_changed={}",
+        changed.to_string().len()
+    );
+
+    // Reconstruct the ordered element array, including the complete ref
+    // rebinding, then compare against a fresh full resync without opaque IDs.
+    let mut reconstructed = baseline["elements"].as_array().unwrap().clone();
+    for change in changed["changes"].as_array().unwrap() {
+        reconstructed[change["index"].as_u64().unwrap() as usize] = change["element"].clone();
+    }
+    for (i, element) in reconstructed.iter_mut().enumerate() {
+        element["element_ref"] = changed["element_refs"][i].clone();
+        element["parent_ref"] = changed["parent_indices"][i]
+            .as_u64()
+            .map(|parent| changed["element_refs"][parent as usize].clone())
+            .unwrap_or(Value::Null);
+    }
+    let fresh = payload(inspect(baseline["snapshot_ref"].clone()).await?)?;
+    assert_eq!(fresh["type"], "window_snapshot"); // stale base -> full
+    let normalize = |mut elements: Vec<Value>| {
+        let refs: Vec<_> = elements
+            .iter()
+            .map(|element| element["element_ref"].clone())
+            .collect();
+        for element in &mut elements {
+            element["parent_ref"] = refs
+                .iter()
+                .position(|r| *r == element["parent_ref"])
+                .map(|index| json!(index))
+                .unwrap_or(Value::Null);
+            element["element_ref"] = Value::Null;
+        }
+        elements
+    };
+    assert_eq!(
+        normalize(reconstructed),
+        normalize(fresh["elements"].as_array().unwrap().clone())
+    );
+    let mut latest = fresh;
+    for mode in ["extra", "incomplete", "changed"] {
+        std::fs::write(&delta_state, mode)?;
+        latest = payload(inspect(latest["snapshot_ref"].clone()).await?)?;
+        assert_eq!(latest["type"], "window_snapshot");
+    }
+    // Change bounds, then ensure an ordinary legacy response has no delta
+    // fields and does not retire refs belonging to the opted-in batch.
+    let bounded = payload(
+        both(
+            "inspect_window",
+            json!({"context_id":delta_ctx,
+        "process_id":101,"window_id":88,"include_screenshot":false,"max_depth":24,
+        "delta":{"base_snapshot_ref":latest["snapshot_ref"]}}),
+        )
+        .await?,
+    )?;
+    assert_eq!(bounded["type"], "window_snapshot");
+    let legacy_inspect = payload(
+        both(
+            "inspect_window",
+            json!({"context_id":delta_ctx,
+        "process_id":101,"window_id":88,"include_screenshot":false}),
+        )
+        .await?,
+    )?;
+    assert!(legacy_inspect.get("delta_status").is_none());
+    assert!(legacy_inspect.get("context_id").is_none());
+    // Other context's opaque base is never accepted as a patch baseline.
+    let other = payload(both("open_interaction_context", json!({})).await?)?;
+    let resync = payload(
+        both(
+            "inspect_window",
+            json!({"context_id":other["context_id"],
+        "process_id":101,"window_id":88,"include_screenshot":false,
+        "delta":{"base_snapshot_ref":bounded["snapshot_ref"]}}),
+        )
+        .await?,
+    )?;
+    assert_eq!(resync["type"], "window_snapshot");
+    payload(
+        both(
+            "close_interaction_context",
+            json!({"context_id":other["context_id"]}),
+        )
+        .await?,
+    )?;
+    payload(both("close_interaction_context", json!({"context_id":delta_ctx})).await?)?;
+    assert_eq!(count(), 0);
     let action_ctx = payload(both("open_interaction_context", json!({})).await?)?;
     let ctx = &action_ctx["context_id"];
     let invalid = both(
@@ -1184,6 +1322,29 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
         assert_eq!(pair[0]["pid"], pair[1]["pid"]);
         assert_eq!(pair[0]["window_id"], pair[1]["window_id"]);
     }
+    // The newly published element ref of a patch is usable for the normal
+    // exact-window action contract; the ordinal itself is never authority.
+    let full = payload(
+        both(
+            "inspect_window",
+            json!({"context_id":ctx,"process_id":101,
+        "window_id":88,"include_screenshot":false,"delta":{}}),
+        )
+        .await?,
+    )?;
+    let patch = payload(both("inspect_window", json!({"context_id":ctx,"process_id":101,
+        "window_id":88,"include_screenshot":false,"delta":{"base_snapshot_ref":full["snapshot_ref"]}})).await?)?;
+    assert_eq!(patch["type"], "window_snapshot_delta");
+    let click = payload(
+        both(
+            "click",
+            json!({"context_id":ctx,"process_id":101,
+        "window_id":88,"element_ref":patch["element_refs"][1]}),
+        )
+        .await?,
+    )?;
+    assert_eq!(click["type"], "pointer_click_completed");
+    assert_eq!(count(), 10);
     // An ambiguous action must never start post verification.
     let ambiguous_id = handle.new_operation_id();
     let ambiguous = both(
@@ -1194,7 +1355,7 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
     .await?;
     assert_eq!(ambiguous["result"]["isError"], true);
     assert!(ambiguous.to_string().contains(&ambiguous_id));
-    assert_eq!(count(), 10);
+    assert_eq!(count(), 11);
     assert_eq!(
         handle
             .desktop_quarantine()
