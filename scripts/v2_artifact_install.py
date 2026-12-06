@@ -16,6 +16,7 @@ from pathlib import Path
 import platform
 import plistlib
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -70,6 +71,8 @@ SECRET_FILES = (
     "tls-server.key",
     "trusted-proxy.key",
 )
+AUDIT_KEY_NAME = "audit-fingerprint.key"
+
 TRUST_FILES = (
     "hub.pub",
     "grant.pub",
@@ -291,6 +294,34 @@ def copy_provisioning(src: Path, root: Path) -> None:
             dst.chmod(mode)
 
 
+def provision_audit_key(root: Path) -> None:
+    """Create a deployment-private HMAC key, never an authorization identity."""
+    directory = root / "v2" / "secrets"
+    private_dir(directory)
+    path = directory / AUDIT_KEY_NAME
+    # Exclusive creation with restrictive mode from the first byte; never replace a
+    # previous generation, even when the previous file is a dangling symlink.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags, 0o600)
+    except FileExistsError as exc:
+        raise InstallError("refusing to replace audit fingerprint key") from exc
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(secrets.token_hex(32).encode("ascii") + b"\n")
+            output.flush()
+            os.fsync(output.fileno())
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError as exc:
+        # No activation on failed publication. Keep the file for explicit
+        # operator inspection; do not silently replace a potentially used key.
+        raise InstallError("audit fingerprint key publication failed") from exc
+
+
 def install(args) -> None:
     if sys.platform != "darwin":
         raise InstallError("single-Mac artifact install requires macOS")
@@ -345,6 +376,7 @@ def install(args) -> None:
         for rel in ("bin", "v2", "v2/state", "v2/state/hub", "v2/state/agent", "v2/handoff", "rollback"):
             private_dir(root / rel)
         copy_provisioning(provisioning, root)
+        provision_audit_key(root)
         runtime_name = f"runtime-{str(manifest['source_commit'])[:12]}-{paired[:12]}"
         runtime = root / "v2/handoff" / runtime_name
         if runtime.exists():

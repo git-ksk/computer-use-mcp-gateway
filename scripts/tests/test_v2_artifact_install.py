@@ -1,6 +1,7 @@
 import argparse
 import importlib.util
 import json
+import plistlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -158,6 +159,37 @@ class ArtifactInstallTests(unittest.TestCase):
         with self.assertRaises(mod.InstallError):
             mod.verify_provisioning(root)
 
+    def test_audit_key_is_private_unique_and_never_replaced(self):
+        roots = [self.root / "install-a", self.root / "install-b"]
+        keys = []
+        for root in roots:
+            mod.provision_audit_key(root)
+            path = root / "v2/secrets" / mod.AUDIT_KEY_NAME
+            original = path.read_bytes()
+            self.assertRegex(original, rb"^[0-9a-f]{64}\n$")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            with self.assertRaises(mod.InstallError):
+                mod.provision_audit_key(root)
+            self.assertEqual(path.read_bytes(), original)
+            keys.append(original)
+        self.assertNotEqual(keys[0], keys[1])
+
+    def test_audit_key_refuses_symlink(self):
+        root = self.root / "install"
+        directory = root / "v2/secrets"
+        mod.private_dir(directory)
+        target = self.root / "absent-target"
+        (directory / mod.AUDIT_KEY_NAME).symlink_to(target)
+        with self.assertRaises(mod.InstallError):
+            mod.provision_audit_key(root)
+        self.assertFalse(target.exists())
+
+    def test_audit_key_publication_failure_refuses_install(self):
+        root = self.root / "install"
+        with mock.patch.object(mod.os, "fsync", side_effect=OSError("ENOSPC")):
+            with self.assertRaisesRegex(mod.InstallError, "publication failed"):
+                mod.provision_audit_key(root)
+
     def test_clean_install_starts_paired_services_then_doctor_and_status(self):
         bundle = self.bundle()
         profile = self.profile()
@@ -211,6 +243,16 @@ class ArtifactInstallTests(unittest.TestCase):
         self.assertEqual(runtime_manifest["control_schema_version"], 10)
         self.assertEqual(runtime_manifest["capability_schema_version"], 6)
         self.assertEqual({x["name"] for x in runtime_manifest["binaries"]}, set(mod.RUNTIME_BINARIES))
+        audit_key = installed / "v2/secrets" / mod.AUDIT_KEY_NAME
+        hub_plist = plistlib.loads(
+            (self.root / "LaunchAgents" / mod.PLISTS["com.github.git-ksk.cumg-v2-hub"]).read_bytes()
+        )
+        self.assertEqual(
+            hub_plist["EnvironmentVariables"]["CUMG_V2_AUDIT_FINGERPRINT_SECRET_FILE"],
+            str(audit_key.resolve()),
+        )
+        self.assertNotIn(audit_key.read_bytes().strip(), plistlib.dumps(hub_plist))
+        self.assertEqual(audit_key.stat().st_mode & 0o777, 0o600)
         self.assertTrue((installed / "mutation-authority").is_dir())
         ephemeral_parent = self.root / "run" / "agent-ephemeral"
         self.assertTrue(ephemeral_parent.is_dir())
