@@ -54,6 +54,9 @@ struct Args {
     /// Stable-signed Secure Enclave recovery helper used only for the non-interactive `public` operation.
     #[arg(long, env = "CUMG_V2_RECOVERY_HELPER")]
     recovery_helper: Option<PathBuf>,
+    /// Inspect the configured audit key file, not proof that the live Hub loaded it.
+    #[arg(long, env = "CUMG_V2_AUDIT_FINGERPRINT_SECRET_FILE")]
+    audit_fingerprint_secret_file: Option<PathBuf>,
     #[arg(long)]
     json: bool,
 }
@@ -75,6 +78,15 @@ fn main() -> ExitCode {
         .unwrap_or_else(|| home.join("Library/Caches/cumg-v2"));
     let binary_dir = args.binary_dir.unwrap_or_else(|| root.join("bin"));
     let config = DoctorConfig {
+        audit_fingerprint_secret_file: args.audit_fingerprint_secret_file.or_else(|| {
+            computer_use_mcp_gateway::v2_status_collector::read_launchd_environment(
+                &home,
+                &args.hub_launchd_label,
+                "CUMG_V2_AUDIT_FINGERPRINT_SECRET_FILE",
+            )
+            .map(PathBuf::from)
+        }),
+
         hub_state_dir: args
             .hub_state_dir
             .unwrap_or_else(|| root.join("v2/state/hub")),
