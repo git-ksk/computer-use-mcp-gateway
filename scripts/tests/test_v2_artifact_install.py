@@ -190,6 +190,86 @@ class ArtifactInstallTests(unittest.TestCase):
             with self.assertRaisesRegex(mod.InstallError, "publication failed"):
                 mod.provision_audit_key(root)
 
+    def audit_upgrade_fixture(self):
+        root = self.root / "upgrade"
+        for directory in (root, root / "v2", root / "v2/secrets"):
+            mod.private_dir(directory)
+        plist = self.root / "hub.plist"
+        label = "com.github.git-ksk.cumg-v2-hub"
+        data = {"Label": label, "EnvironmentVariables": {
+            "CUMG_V2_HUB_STATE_DIR": str(root / "v2/state/hub"),
+            "OTHER_SETTING": "preserved",
+        }}
+        plist.write_bytes(plistlib.dumps(data))
+        plist.chmod(0o600)
+        return root, plist, label
+
+    def test_upgrade_provisions_and_reuses_key_without_rotation(self):
+        root, plist, label = self.audit_upgrade_fixture()
+        mod.prepare_audit_key_upgrade(root, plist, label)
+        key = root / "v2/secrets" / mod.AUDIT_KEY_NAME
+        original = key.read_bytes()
+        rendered = plistlib.loads(plist.read_bytes())
+        self.assertEqual(rendered["EnvironmentVariables"][mod.AUDIT_KEY_ENV], str(key))
+        self.assertEqual(rendered["EnvironmentVariables"]["OTHER_SETTING"], "preserved")
+        self.assertNotIn(original.strip(), plist.read_bytes())
+        before = plist.read_bytes()
+        mod.prepare_audit_key_upgrade(root, plist, label)
+        self.assertEqual(key.read_bytes(), original)
+        self.assertEqual(plist.read_bytes(), before)
+
+    def test_upgrade_supports_legacy_readable_install_root(self):
+        root, plist, label = self.audit_upgrade_fixture()
+        root.chmod(0o755)
+        mod.prepare_audit_key_upgrade(root, plist, label)
+        self.assertEqual(root.stat().st_mode & 0o777, 0o755)
+
+    def test_upgrade_preserves_custom_key_and_refuses_ambiguous_cli_override(self):
+        root, plist, label = self.audit_upgrade_fixture()
+        key = self.root / "custom.key"
+        key.write_text("a" * 64)
+        key.chmod(0o600)
+        data = plistlib.loads(plist.read_bytes())
+        data["EnvironmentVariables"][mod.AUDIT_KEY_ENV] = str(key)
+        plist.write_bytes(plistlib.dumps(data))
+        before = plist.read_bytes()
+        mod.prepare_audit_key_upgrade(root, plist, label)
+        self.assertEqual(plist.read_bytes(), before)
+        self.assertFalse((root / "v2/secrets" / mod.AUDIT_KEY_NAME).exists())
+        data["ProgramArguments"] = ["v2_hub", "--audit-fingerprint-secret-file=/other"]
+        plist.write_bytes(plistlib.dumps(data))
+        before = plist.read_bytes()
+        with self.assertRaises(mod.InstallError):
+            mod.prepare_audit_key_upgrade(root, plist, label)
+        self.assertEqual(plist.read_bytes(), before)
+
+    def test_upgrade_reuses_key_after_interruption_before_plist_publication(self):
+        root, plist, label = self.audit_upgrade_fixture()
+        mod.provision_audit_key(root)
+        key = root / "v2/secrets" / mod.AUDIT_KEY_NAME
+        original = key.read_bytes()
+        mod.prepare_audit_key_upgrade(root, plist, label)
+        self.assertEqual(key.read_bytes(), original)
+
+    def test_upgrade_refuses_invalid_existing_key_without_plist_change(self):
+        root, plist, label = self.audit_upgrade_fixture()
+        key = root / "v2/secrets" / mod.AUDIT_KEY_NAME
+        key.write_text("short")
+        key.chmod(0o600)
+        before = plist.read_bytes()
+        with self.assertRaises(mod.InstallError):
+            mod.prepare_audit_key_upgrade(root, plist, label)
+        self.assertEqual(plist.read_bytes(), before)
+        self.assertEqual(key.read_text(), "short")
+
+    def test_upgrade_refuses_wrong_profile(self):
+        root, plist, label = self.audit_upgrade_fixture()
+        before = plist.read_bytes()
+        with self.assertRaises(mod.InstallError):
+            mod.prepare_audit_key_upgrade(root, plist, "wrong")
+        self.assertEqual(plist.read_bytes(), before)
+        self.assertFalse((root / "v2/secrets" / mod.AUDIT_KEY_NAME).exists())
+
     def test_clean_install_starts_paired_services_then_doctor_and_status(self):
         bundle = self.bundle()
         profile = self.profile()
