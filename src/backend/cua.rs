@@ -366,6 +366,9 @@ impl ComputerUseBackend for CuaBackend {
         arguments: Option<JsonObject>,
         mut cancellation: watch::Receiver<bool>,
     ) -> Result<CallToolResult> {
+        let _latency = crate::v2_observability::StageTimer::start(
+            crate::v2_observability::LatencyStage::CuaCall,
+        );
         // A single physical desktop is a shared mutable resource. Serialize all
         // backend operations in V1 so independent MCP clients cannot interleave
         // clicks, keystrokes, snapshots, and stateful element-index operations.

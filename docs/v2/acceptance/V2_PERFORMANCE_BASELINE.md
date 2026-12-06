@@ -72,3 +72,21 @@ and do not isolate Tunnel overhead. No claim of 30% improvement is made.
 - Compare disposable native click, input+verify and browser tasks with exact target
   and action-result checks; report calls, bytes, success, latency, and refusal behavior.
 - Keep this issue open until the full matched candidate evaluation and regression gate.
+
+## Candidate instrumentation (not yet measured)
+
+The existing opt-in OpenTelemetry metrics provider now initializes nine closed
+`cumg.v2.latency.*` histograms (milliseconds) once at process startup.
+When metrics are disabled, the request path does not read a clock or create an
+instrument. Measurements are aggregate, include failures/cancellation, and carry
+no labels, IDs or payload. Enable only on the isolated evaluation candidate via
+the standard OTLP metrics configuration; no production configuration change.
+
+Boundaries: northbound handler (not HTTP wire encoding), semantic execution
+(including admission and result wait), Hub dispatch, grant signer invocation,
+Hub persistence (capture/commit/promotion), Hub encode+enqueue (not gRPC wire time),
+Agent persistence, Agent Computer Use (including staging/recovery), and Cua call
+(including lock wait/reconnect). They overlap and must not be summed or subtracted
+as mutually exclusive stage timings. Per-operation correlation, precise network
+and queue attribution, histogram export validation and measured overhead remain
+open. Histogram estimates are not exact sample quantiles.

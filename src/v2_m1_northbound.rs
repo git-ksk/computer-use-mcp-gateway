@@ -2847,6 +2847,9 @@ impl V2NorthboundMcp {
         operation: NorthboundOperationCall,
         context: &RequestContext<RoleServer>,
     ) -> Result<DeviceResult, McpError> {
+        let _latency = crate::v2_observability::StageTimer::start(
+            crate::v2_observability::LatencyStage::NorthboundExecution,
+        );
         let AuthorizedSemanticCommand {
             command,
             recovery_target,
@@ -3003,6 +3006,9 @@ impl ServerHandler for V2NorthboundMcp {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        let _latency = crate::v2_observability::StageTimer::start(
+            crate::v2_observability::LatencyStage::NorthboundHandler,
+        );
         let auth = Self::auth_context(&context)?;
         let mut arguments = request.arguments;
         if request.name.as_ref() == TOOL_OPEN_INTERACTION_CONTEXT {

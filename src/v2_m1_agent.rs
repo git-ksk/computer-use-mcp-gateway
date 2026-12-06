@@ -485,6 +485,9 @@ impl AgentService {
     }
 
     fn persist_state_inner(&self, terminal_proof: bool) -> Result<(), AgentServiceError> {
+        let _latency = crate::v2_observability::StageTimer::start(
+            crate::v2_observability::LatencyStage::AgentPersistence,
+        );
         let terminal_evidence: Vec<_> = self.terminal_evidence.iter().cloned().collect();
         let backend_execution_receipts: Vec<_> = self
             .backend_execution_receipts
@@ -2984,6 +2987,9 @@ async fn execute_computer_use_operation(
     cancellation: watch::Receiver<bool>,
 ) -> AgentOperationOutcome {
     use crate::v2_browser_runtime::{BrowserBackendCommand, BrowserBackendResult};
+    let _latency = crate::v2_observability::StageTimer::start(
+        crate::v2_observability::LatencyStage::AgentComputerUse,
+    );
 
     let device_generation = receipt_context.operation.device_generation;
     let capability_revision = receipt_context.capability_revision;

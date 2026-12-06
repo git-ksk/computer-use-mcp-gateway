@@ -16,9 +16,12 @@ use crate::{
     v2_m0_transport::CancellationDisposition,
 };
 use anyhow::{Context, Result};
-use opentelemetry::{KeyValue, global, trace::TracerProvider as _};
+use opentelemetry::{KeyValue, global, metrics::Histogram, trace::TracerProvider as _};
 use opentelemetry_sdk::{Resource, metrics::SdkMeterProvider, trace::SdkTracerProvider};
-use std::time::Duration;
+use std::{
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
 pub trait SafeErrorCode {
@@ -94,6 +97,9 @@ pub fn init(service_name: &'static str) -> Result<ObservabilityGuard> {
         .try_init()
         .context("failed to initialize OpenTelemetry tracing subscriber")?;
 
+    if meter_provider.is_some() {
+        init_stage_histograms();
+    }
     Ok(ObservabilityGuard {
         tracer_provider,
         meter_provider,
@@ -144,6 +150,88 @@ pub enum BackendFailureReason {
     Timeout,
     AmbiguousOutcome,
     Reconnect,
+}
+
+/// Closed, process-local timing boundaries. These are nested measurements,
+/// not mutually exclusive stages or cross-host timestamps.
+#[repr(usize)]
+#[derive(Debug, Clone, Copy)]
+pub enum LatencyStage {
+    NorthboundHandler,
+    NorthboundExecution,
+    HubDispatch,
+    HubGrantSigning,
+    HubPersistence,
+    HubEncodeEnqueue,
+    AgentPersistence,
+    AgentComputerUse,
+    CuaCall,
+}
+
+impl LatencyStage {
+    const ALL: [Self; 9] = [
+        Self::NorthboundHandler,
+        Self::NorthboundExecution,
+        Self::HubDispatch,
+        Self::HubGrantSigning,
+        Self::HubPersistence,
+        Self::HubEncodeEnqueue,
+        Self::AgentPersistence,
+        Self::AgentComputerUse,
+        Self::CuaCall,
+    ];
+
+    const fn metric_name(self) -> &'static str {
+        match self {
+            Self::NorthboundHandler => "cumg.v2.latency.northbound_handler",
+            Self::NorthboundExecution => "cumg.v2.latency.northbound_execution",
+            Self::HubDispatch => "cumg.v2.latency.hub_dispatch",
+            Self::HubGrantSigning => "cumg.v2.latency.hub_grant_signing",
+            Self::HubPersistence => "cumg.v2.latency.hub_persistence",
+            Self::HubEncodeEnqueue => "cumg.v2.latency.hub_encode_enqueue",
+            Self::AgentPersistence => "cumg.v2.latency.agent_persistence",
+            Self::AgentComputerUse => "cumg.v2.latency.agent_computer_use",
+            Self::CuaCall => "cumg.v2.latency.cua_call",
+        }
+    }
+}
+
+static STAGE_HISTOGRAMS: OnceLock<[Histogram<f64>; LatencyStage::ALL.len()]> = OnceLock::new();
+
+fn init_stage_histograms() {
+    let meter = global::meter("computer-use-mcp-gateway");
+    STAGE_HISTOGRAMS.get_or_init(|| {
+        LatencyStage::ALL.map(|stage| {
+            meter
+                .f64_histogram(stage.metric_name())
+                .with_unit("ms")
+                .build()
+        })
+    });
+}
+
+/// No clock read or metric instrument creation occurs on the request path when
+/// OTLP metrics are disabled. A timer records elapsed time even on refusal/cancellation, without
+/// retaining IDs, arguments, backend payloads, or arbitrary labels.
+#[must_use]
+pub struct StageTimer(Option<(&'static Histogram<f64>, Instant)>);
+
+impl StageTimer {
+    pub fn start(stage: LatencyStage) -> Self {
+        Self(
+            STAGE_HISTOGRAMS
+                .get()
+                .map(|histograms| (&histograms[stage as usize], Instant::now())),
+        )
+    }
+}
+
+impl Drop for StageTimer {
+    fn drop(&mut self) {
+        if let Some((histogram, start)) = self.0.take() {
+            histogram.record(start.elapsed().as_secs_f64() * 1_000.0, &[]);
+        }
+    }
 }
 
 pub fn agent_session_started() {
@@ -499,6 +587,16 @@ mod tests {
             "tool",
         ] {
             assert!(!METRIC_ATTRIBUTE_KEYS.contains(&forbidden));
+        }
+    }
+
+    #[test]
+    fn stage_metric_names_are_closed_unique_and_indexed() {
+        let mut names = std::collections::BTreeSet::new();
+        for (index, stage) in LatencyStage::ALL.into_iter().enumerate() {
+            assert_eq!(stage as usize, index);
+            assert!(stage.metric_name().starts_with("cumg.v2.latency."));
+            assert!(names.insert(stage.metric_name()));
         }
     }
 

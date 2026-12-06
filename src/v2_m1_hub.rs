@@ -1541,6 +1541,9 @@ impl SingleDeviceHub {
         operation_id: &str,
         pending: &mut HashMap<String, PendingOperation>,
     ) -> Result<DispatchOutcome, HubServiceError> {
+        let _latency = crate::v2_observability::StageTimer::start(
+            crate::v2_observability::LatencyStage::HubDispatch,
+        );
         let (owner, device_command, expected_semantic_constraint_snapshot, handoff) = {
             let operation = pending
                 .get(operation_id)
@@ -1566,20 +1569,24 @@ impl SingleDeviceHub {
             operation_id: operation_id.to_owned(),
             command: device_command,
         };
-        let grant = match self
-            .inner
-            .material
-            .grant_signer
-            .issue_for_device_capability(
-                &self.inner.device_id,
-                command.command.capability(),
-                session_clock
-                    .now_ms()
-                    .saturating_sub(GRANT_ISSUED_AT_SAFETY_MS),
-                DEFAULT_GRANT_TTL_MS,
-            )
-            .await
-        {
+        let grant_result = {
+            let _latency = crate::v2_observability::StageTimer::start(
+                crate::v2_observability::LatencyStage::HubGrantSigning,
+            );
+            self.inner
+                .material
+                .grant_signer
+                .issue_for_device_capability(
+                    &self.inner.device_id,
+                    command.command.capability(),
+                    session_clock
+                        .now_ms()
+                        .saturating_sub(GRANT_ISSUED_AT_SAFETY_MS),
+                    DEFAULT_GRANT_TTL_MS,
+                )
+                .await
+        };
+        let grant = match grant_result {
             Ok(grant) => grant,
             Err(error) => {
                 return self
@@ -4526,6 +4533,9 @@ fn persist_locked_sync(
     inner: &HubInner,
     persistent: &mut PersistentHubState,
 ) -> Result<(), HubServiceError> {
+    let _latency = crate::v2_observability::StageTimer::start(
+        crate::v2_observability::LatencyStage::HubPersistence,
+    );
     let state = HubPersistentState::capture(&persistent.registry, &persistent.execution);
     match commit_hub_state_sync(inner, persistent.writer, &state) {
         Ok(committed) => {
@@ -4546,6 +4556,9 @@ async fn persist_locked(
     inner: &HubInner,
     persistent: &mut PersistentHubState,
 ) -> Result<(), HubServiceError> {
+    let _latency = crate::v2_observability::StageTimer::start(
+        crate::v2_observability::LatencyStage::HubPersistence,
+    );
     let state = HubPersistentState::capture(&persistent.registry, &persistent.execution);
     match commit_hub_state(inner, persistent.writer, &state).await {
         Ok(committed) => {
@@ -4569,6 +4582,9 @@ async fn persist_execution_candidate_locked(
     persistent: &mut PersistentHubState,
     candidate: AuthoritativeOperationController,
 ) -> Result<(), HubServiceError> {
+    let _latency = crate::v2_observability::StageTimer::start(
+        crate::v2_observability::LatencyStage::HubPersistence,
+    );
     let state = HubPersistentState::capture(&persistent.registry, &candidate);
     let committed = commit_hub_state(inner, persistent.writer, &state).await?;
     // Candidate state is promoted to live authority only after the provider's read-after-commit
@@ -4606,6 +4622,9 @@ async fn send_command_hub(
     sender: &mpsc::Sender<Result<HubFrame, Status>>,
     message: HubToAgent,
 ) -> Result<(), HubCommandSendError> {
+    let _latency = crate::v2_observability::StageTimer::start(
+        crate::v2_observability::LatencyStage::HubEncodeEnqueue,
+    );
     let frame = encode_hub_frame(&message).map_err(HubCommandSendError::EncodeBeforeEnqueue)?;
     sender
         .send(Ok(frame))

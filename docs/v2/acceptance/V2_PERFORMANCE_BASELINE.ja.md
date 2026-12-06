@@ -58,3 +58,21 @@ MacOSMCPから独立して既存Caddy Proxy（8103）経由で逐次実行。
 - CPU/RSS・永続状態書込み・チェックポイント増加を内容非公開で計測。
 - 専用テストGUIでネイティブクリック、入力検証、ブラウザ操作を比較。
 - 候補版の同条件評価と回帰ゲートまではIssueをクローズしない。
+
+## 候補版の区間計測（実測前）
+
+既存のオプトインOpenTelemetry metricsで起動時に9種類の
+`cumg.v2.latency.*` ヒストグラム（ms）を初期化する。
+metrics無効時の要求経路ではクロック取得や計測器生成を行わない。
+失敗・キャンセルも含む集約計測で、ラベル・ID・payloadを保持しない。
+標準OTLP metrics設定を使い、隔離した評価候補版だけで有効化する。
+本番設定は変更していない。
+
+区間：northbound handler（HTTP符号化を含まない）、semantic execution
+（受付・結果待機を含む）、Hub dispatch、grant signer呼出、
+Hub永続化（capture/commit/promotion）、Hub符号化・enqueue
+（gRPC通信時間ではない）、Agent永続化、Agent Computer Use
+（staging/recoveryを含む）、Cua呼出（ロック待機・再接続を含む）。
+重複区間なので合算や単純減算はしない。操作単位の相関、ネットワーク・
+キュー区間の精密計測、OTLP出力試験、計測オーバーヘッド実測は残作業。
+ヒストグラムの推定分位値と生サンプルの分位値を区別する。
