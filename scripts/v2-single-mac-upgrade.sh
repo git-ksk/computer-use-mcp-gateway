@@ -1158,6 +1158,7 @@ restore_preinstall_profile() {
   UPGRADE_FAILURE_STATUS="operator_action_required"
   UPGRADE_FAILURE_REASON="preinstall_restore_attempted"
   UPGRADE_OPERATOR_ACTION="inspect_upgrade_status"
+  cp -p "$ROLLBACK/launchd/$(basename "$HUB_PLIST")" "$HUB_PLIST" 2>/dev/null || true
   cp -p "$ROLLBACK/launchd/$(basename "$AGENT_PLIST")" "$AGENT_PLIST" 2>/dev/null || true
   if [[ "$MUTATION_AUTHORITY_CREATED" == "1" && "$MUTATION_AUTHORITY_DIR" == "$ROOT/mutation-authority" ]]; then
     rm -rf "$MUTATION_AUTHORITY_DIR" 2>/dev/null || true
@@ -1262,6 +1263,27 @@ if [[ "$WORKSPACE_MUTATION_MODE_MIGRATION" == "1" ]]; then
     exit 2
   fi
 fi
+
+# The Hub is stopped, its original plist is backed up, and existing authority
+# has been verified. Never change or rotate an already configured audit key.
+if ! python3 - "$SUPPORT_ROOT" "$ROOT" "$HUB_PLIST" "$HUB_LABEL" "$RUN_ROOT" <<'PYAUDITKEY'
+import pathlib, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+from v2_artifact_install import prepare_audit_key_upgrade
+try:
+    prepare_audit_key_upgrade(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), sys.argv[4], pathlib.Path(sys.argv[5]))
+except Exception:
+    # Do not expose a key, configured path, or private plist contents.
+    print("REFUSED reason=audit_fingerprint_key_preparation_failed", file=sys.stderr)
+    raise SystemExit(2)
+PYAUDITKEY
+then
+  restore_preinstall_profile
+  echo "REFUSED reason=audit_fingerprint_key_preparation_failed rollback=$ROLLBACK" >&2
+  exit 2
+fi
+
 
 install_atomic() {
   local source="$1" destination="$2" tmp

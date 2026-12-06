@@ -4,7 +4,7 @@
 
 CUMG uses Semantic Versioning with an explicit pre-1.0 policy.
 
-Current released line: **0.8.x**. `v0.8.0` is the released Backend Portability & Recovery Safety baseline.
+Release line: **0.9.x**. `v0.9.0` is the Privacy-safe Auditability & Recovery Resilience baseline; publication is source-only pre-release.
 
 ## Version shape
 
@@ -53,7 +53,7 @@ Security emergency changes may break compatibility when preserving compatibility
 ## Schema versions are independent
 
 Project/crate versions, wire protocol schemas, capability-advertisement schemas, and durable-state schemas serve different purposes. The released v0.7 baseline keeps the live pairing at CONTROL_SCHEMA_VERSION = 12, capability schema 8, DEVICE_REGISTRY_SNAPSHOT_SCHEMA_VERSION = 8, and HUB_AGENT_SCHEMA_VERSION = 6, matching released v0.6 at the live protocol boundary. v0.7 separately advances durable execution-safety state to schema v14 and Agent M1 persistence to schema v6. Released v0.5 used control 10 / capability 6 / registry 8 / Hub-Agent 6; the historical #106 v0.6 development pairing used control 11 / capability 7. HUB_AGENT_SCHEMA_VERSION remains 6 because the outer signed envelope is unchanged. Mixed live versions fail closed. Released v0.8 advances only the Hub durable execution-safety state to schema v15 for #377 Hub-authoritative pre-enqueue non-delivery evidence; historical v0.7 schema-v14 state remains readable, and the live control/capability/registry/Hub-Agent pairing remains 12/8/8/6.
-The v0.11.0 candidate for #283 additionally introduces **Hub M1 persistence schema 7** for provider-neutral durable revision/writer-epoch fencing; this is separate from execution-safety schema v15 and does not change the live 12/8/8/6 protocol pairing. Historical Hub M1 schema 5/6 is accepted as unfenced migration input, but the first authoritative Hub writer publishes schema 7 with a positive fence revision/epoch before serving. Schema 7 without that fence fails closed. Offline maintenance preserves legacy 5/6 writer shape, while authority-bearing maintenance on schema 7 advances revision under the existing epoch using conditional publication; a restarted Hub then acquires a strictly newer epoch.
+The v0.11.0 candidate for #283 additionally introduces **Hub M1 persistence schema 7** for provider-neutral durable revision/writer-epoch fencing; this is separate from the execution-safety schema and does not change the live 12/8/8/6 protocol pairing. Historical Hub M1 schema 5/6 is accepted as unfenced migration input, but the first authoritative Hub writer publishes schema 7 with a positive fence revision/epoch before serving. Schema 7 without that fence fails closed. Offline maintenance preserves legacy 5/6 writer shape, while authority-bearing maintenance on schema 7 advances revision under the existing epoch using conditional publication; a restarted Hub then acquires a strictly newer epoch.
 
 - `CONTROL_SCHEMA_VERSION` changes when the live control-schema compatibility boundary changes.
 - capability-advertisement schema version changes when that live advertisement boundary changes.
@@ -140,3 +140,7 @@ Use SemVer pre-release identifiers only when a candidate build needs validation 
 ## Changelog rule
 
 `CHANGELOG.md` is release-oriented, not a duplicate commit log. Include user/operator-relevant capability, compatibility, migration, security, supported-backend, reliability/operations, and acceptance changes. Routine internal refactors and purely editorial changes do not need individual bullets unless they materially affect a release claim.
+
+The v0.9.0 release (#419) introduces execution-safety schema v16 and optional effectful MCP `operation_purpose`, a closed v1 enumeration. Missing labels are shown as `unspecified` in owner-local inspection; no historical backfill, arbitrary free text, secret content, execution proof, authorization, or replay authority is introduced. The new reader accepts historical v1–v15 state; downgrade that would discard stored purpose metadata is refused. The outer Hub-Agent transport schema is unchanged; #415 advances the nested control/capability pairing to 13/9.
+
+The v0.9.0 release (#415) adds typed storage_capacity and advances live control/capability schemas to 13/9; registry/Hub-Agent remain 8/6. Persisted schema-8 advertisements are discarded on restore; a fresh Agent must advertise schema 9. Upgrade Hub/Agent/signer/operator tooling together. Explicitly grant the new capability to the intended principal/device and signer policy; no automatic authority expansion.

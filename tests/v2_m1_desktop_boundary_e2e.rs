@@ -251,6 +251,23 @@ async fn shell_and_cua_share_one_owner_fence_quarantine_and_resolution_boundary(
             .operation_id,
         ambiguous_click_operation
     );
+    let storage = handle
+        .start_command_as(bob.clone(), DeviceCommand::StorageCapacity)
+        .await?
+        .wait()
+        .await?;
+    assert_eq!(storage.receipt.terminal_state, HubOperationState::Completed);
+    assert!(matches!(
+        storage.result,
+        DeviceResult::StorageCapacity {
+            state_available_bytes: Some(_),
+            temp_available_bytes: Some(_),
+        }
+    ));
+    assert_eq!(
+        handle.desktop_quarantine().await.unwrap().operation_id,
+        ambiguous_click_operation
+    );
     assert!(matches!(
         handle
             .start_command_as(

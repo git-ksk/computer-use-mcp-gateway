@@ -169,6 +169,13 @@ pub fn collect_operator_status(config: &OperatorStatusCollectionConfig) -> Opera
         .or_else(|| default_grant_signer_socket(run_root));
 
     let doctor_config = DoctorConfig {
+        audit_fingerprint_secret_file: read_launchd_environment(
+            &config.home,
+            &config.hub_launchd_label,
+            "CUMG_V2_AUDIT_FINGERPRINT_SECRET_FILE",
+        )
+        .map(PathBuf::from),
+
         hub_state_dir: config
             .hub_state_dir
             .clone()
@@ -341,7 +348,7 @@ fn safe_version(value: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn read_launchd_environment(home: &Path, label: &str, key: &str) -> Option<String> {
+pub fn read_launchd_environment(home: &Path, label: &str, key: &str) -> Option<String> {
     if !label
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
@@ -370,6 +377,6 @@ fn read_launchd_environment(home: &Path, label: &str, key: &str) -> Option<Strin
 }
 
 #[cfg(not(target_os = "macos"))]
-fn read_launchd_environment(_home: &Path, _label: &str, _key: &str) -> Option<String> {
+pub fn read_launchd_environment(_home: &Path, _label: &str, _key: &str) -> Option<String> {
     None
 }

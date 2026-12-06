@@ -1746,6 +1746,7 @@ pub fn is_phase1_protected_command(command: &DeviceCommand) -> bool {
             | DeviceCommand::Shell { .. }
             | DeviceCommand::ReadFile { .. }
             | DeviceCommand::ListDirectory { .. }
+            | DeviceCommand::StorageCapacity
     )
 }
 

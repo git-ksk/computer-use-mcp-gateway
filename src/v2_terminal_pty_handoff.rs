@@ -585,7 +585,7 @@ mod tests {
 
     fn config() -> TerminalPtySpawnConfig {
         TerminalPtySpawnConfig {
-            program: Path::new("/bin/cat").to_path_buf(),
+            program: std::fs::canonicalize("/bin/cat").expect("fixture cat executable"),
             args: Vec::new(),
             cwd: Path::new("/tmp").to_path_buf(),
             env: vec![(OsString::from("TERM"), OsString::from("xterm-256color"))],

@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-pub const CONTROL_SCHEMA_VERSION: u16 = 12;
-pub const CAPABILITY_SCHEMA_VERSION: u16 = 8;
+pub const CONTROL_SCHEMA_VERSION: u16 = 13;
+pub const CAPABILITY_SCHEMA_VERSION: u16 = 9;
 /// First dedicated persisted registry schema. The numeric value intentionally
 /// matches the last historical control schema that was written into this field,
 /// so current rollback binaries can still read newly persisted checkpoints.
@@ -63,6 +63,7 @@ pub enum DeviceCapability {
     PlaywrightTestObserve,
     ReadFile,
     ListDirectory,
+    StorageCapacity,
     WriteWorkspaceFile,
     ListWindows,
     LaunchApplication,
@@ -102,6 +103,7 @@ impl DeviceCapability {
                 | Self::ReadProcessOutput
                 | Self::ReadFile
                 | Self::ListDirectory
+                | Self::StorageCapacity
                 | Self::ListWindows
                 | Self::InspectWindow
                 | Self::VerifyUiState
@@ -122,6 +124,7 @@ impl DeviceCapability {
             | Self::PlaywrightTestObserve
             | Self::ReadFile
             | Self::ListDirectory
+            | Self::StorageCapacity
             | Self::ListWindows
             | Self::InspectWindow
             | Self::VerifyUiState
@@ -659,6 +662,7 @@ pub enum DeviceCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_bytes: Option<u64>,
     },
+    StorageCapacity,
     ListDirectory {
         path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -823,6 +827,7 @@ impl DeviceCommand {
             }
             Self::ReadFile { .. } => DeviceCapability::ReadFile,
             Self::ListDirectory { .. } => DeviceCapability::ListDirectory,
+            Self::StorageCapacity => DeviceCapability::StorageCapacity,
             Self::WriteWorkspaceFile { .. } => DeviceCapability::WriteWorkspaceFile,
             Self::ListWindows { .. } => DeviceCapability::ListWindows,
             Self::LaunchApplication { .. } => DeviceCapability::LaunchApplication,
@@ -872,6 +877,7 @@ impl DeviceCommand {
                 | Self::PlaywrightTestOutput { .. }
                 | Self::ReadFile { .. }
                 | Self::ListDirectory { .. }
+                | Self::StorageCapacity
                 | Self::ListWindows { .. }
                 | Self::InspectWindow { .. }
                 | Self::InspectWindowContextual { .. }
@@ -1086,7 +1092,7 @@ impl DeviceRegistry {
                 7 => capability_schema == 5, // released v0.4.0
                 // Persisted registry shape stayed at 8 while the live v0.5/v0.6
                 // capability schema advanced. Historical ads are discarded below.
-                8 => matches!(capability_schema, 6 | 7),
+                8 => matches!(capability_schema, 6..=8),
                 got => return Err(ControlError::UnsupportedControlSchema { got }),
             };
             if !valid_pairing {
@@ -1906,6 +1912,10 @@ pub enum DeviceResult {
         offset: u64,
         next_offset: Option<u64>,
     },
+    StorageCapacity {
+        state_available_bytes: Option<u64>,
+        temp_available_bytes: Option<u64>,
+    },
     DirectoryEntries {
         entries: Vec<DirectoryEntry>,
         truncated: bool,
@@ -2090,6 +2100,7 @@ impl DeviceResult {
                     Self::TypeTextCompleted,
                     DeviceCommand::TypeText { .. } | DeviceCommand::TypeTextAdvanced { .. }
                 )
+                | (Self::StorageCapacity { .. }, DeviceCommand::StorageCapacity)
                 | (Self::Process { .. }, DeviceCommand::ExecuteProcess { .. })
                 | (Self::Shell { .. }, DeviceCommand::Shell { .. })
                 | (
@@ -3380,5 +3391,38 @@ mod tests {
         assert!(value.get("arguments").is_none());
         assert!(value.get("result").is_none());
         assert!(value.get("screenshot").is_none());
+    }
+}
+
+#[cfg(test)]
+mod storage_capacity_contract_tests {
+    use super::*;
+
+    #[test]
+    fn storage_capacity_is_typed_read_only_and_results_are_bound() {
+        let command = DeviceCommand::StorageCapacity;
+        assert_eq!(command.class(), CapabilityClass::Observe);
+        assert!(command.is_read_only());
+        assert!(command.capability().is_recovery_evidence_read_only());
+        let result = DeviceResult::StorageCapacity {
+            state_available_bytes: Some(0),
+            temp_available_bytes: None,
+        };
+        assert!(result.matches_command(&command));
+        assert!(!result.matches_command(&DeviceCommand::ScreenGeometry));
+        assert!(
+            !DeviceResult::ScreenGeometry {
+                width_points: 1,
+                height_points: 1,
+                scale_factor_milli: 1000
+            }
+            .matches_command(&command)
+        );
+        assert_eq!(
+            serde_json::to_value(result).unwrap(),
+            serde_json::json!({
+                "type": "storage_capacity", "state_available_bytes": 0, "temp_available_bytes": null
+            })
+        );
     }
 }

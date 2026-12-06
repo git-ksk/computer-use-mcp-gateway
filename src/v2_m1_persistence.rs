@@ -300,7 +300,181 @@ pub struct CheckpointStore {
     prefix: String,
 }
 
+/// One bounded, process-owned reserve for Agent terminal checkpoint publication.
+/// On supported Unix platforms the allocated file is unlinked before allocation,
+/// so process exit reclaims it and no allocated reserve survives a crash.
+/// This is best-effort capacity, never a guarantee of successful publication.
+pub struct TerminalEvidenceReserve {
+    file: std::sync::Mutex<Option<File>>,
+    last_rearm_attempt: std::sync::Mutex<std::time::Instant>,
+    rearm_in_progress: std::sync::atomic::AtomicBool,
+}
+
+impl TerminalEvidenceReserve {
+    pub fn new(store: &CheckpointStore) -> Self {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let file = match store.allocate_terminal_reserve() {
+            Ok(file) => file,
+            Err(error) => {
+                tracing::warn!(
+                    error_code = error.safe_error_code(),
+                    "terminal evidence reserve unavailable"
+                );
+                None
+            }
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let file = {
+            let _ = store;
+            None
+        };
+        tracing::info!(
+            event = "v2_terminal_evidence_reserve",
+            outcome = if file.is_some() {
+                "ready"
+            } else {
+                "unavailable"
+            },
+            "terminal evidence reserve startup"
+        );
+        Self {
+            file: std::sync::Mutex::new(file),
+            last_rearm_attempt: std::sync::Mutex::new(std::time::Instant::now()),
+            rearm_in_progress: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Schedule at most one allocation attempt per minute, and only when
+    /// no reserve exists. Allocation runs outside the terminal save lock.
+    /// Lack of a reserve is never permission to skip a durable checkpoint.
+    pub fn claim_rearm_attempt(&self, now: std::time::Instant) -> bool {
+        if !cfg!(any(target_os = "macos", target_os = "linux")) {
+            return false;
+        }
+        let Ok(file) = self.file.try_lock() else {
+            return false;
+        };
+        if file.is_some() {
+            return false;
+        }
+        let Ok(mut last) = self.last_rearm_attempt.try_lock() else {
+            return false;
+        };
+        if now.saturating_duration_since(*last) < std::time::Duration::from_secs(60) {
+            return false;
+        }
+        if self
+            .rearm_in_progress
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return false;
+        }
+        *last = now;
+        true
+    }
+
+    /// Called by a bounded, idle-session worker only after claiming an attempt.
+    pub fn rearm(&self, store: &CheckpointStore) {
+        struct Reset<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _reset = Reset(&self.rearm_in_progress);
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        match store.allocate_terminal_reserve() {
+            Ok(Some(file)) => {
+                if let Ok(mut slot) = self.file.lock() {
+                    if slot.is_none() {
+                        *slot = Some(file);
+                        tracing::info!(
+                            event = "v2_terminal_evidence_reserve",
+                            outcome = "rearmed",
+                            "terminal evidence reserve restored"
+                        );
+                    }
+                }
+            }
+            Ok(None) => tracing::warn!(
+                event = "v2_terminal_evidence_reserve",
+                outcome = "unavailable",
+                "terminal evidence reserve remains unavailable"
+            ),
+            Err(error) => tracing::warn!(
+                event = "v2_terminal_evidence_reserve",
+                outcome = "unavailable",
+                error_code = error.safe_error_code(),
+                "terminal evidence reserve rearm failed"
+            ),
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let _ = store;
+    }
+
+    /// Retry exactly the same persistence operation once, only for a proven
+    /// pre-publication storage-full error. Never retry a dispatched command.
+    pub fn persist<T>(
+        &self,
+        mut save: impl FnMut() -> Result<T, PersistenceError>,
+    ) -> Result<T, PersistenceError> {
+        match save() {
+            Err(error) if matches!(&error, PersistenceError::Io(io) if io.kind() == std::io::ErrorKind::StorageFull) =>
+            {
+                let released = self.file.lock().ok().and_then(|mut slot| slot.take());
+                if let Some(file) = released {
+                    drop(file);
+                    tracing::warn!(
+                        event = "v2_terminal_evidence_reserve",
+                        outcome = "consumed",
+                        "terminal evidence reserve released; retrying checkpoint publication once"
+                    );
+                    save()
+                } else {
+                    Err(error)
+                }
+            }
+            result => result,
+        }
+    }
+}
+
 impl CheckpointStore {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn allocate_terminal_reserve(&self) -> Result<Option<File>, PersistenceError> {
+        use fs2::FileExt;
+        const RESERVE_BYTES: u64 = 8 * MAX_CHECKPOINT_BYTES;
+        const MIN_AVAILABLE_BYTES: u64 = 64 * MAX_CHECKPOINT_BYTES;
+        self.ensure_directory()?;
+        if fs2::available_space(&self.directory).map_err(PersistenceError::Io)?
+            < MIN_AVAILABLE_BYTES
+        {
+            tracing::warn!(
+                "terminal evidence reserve not allocated under existing storage pressure"
+            );
+            return Ok(None);
+        }
+        let (path, mut file) = self.create_pending_checkpoint()?;
+        // Unlink the empty inode before allocating. No persistent reserve name,
+        // no opportunity for a later process to delete a previous reserve.
+        fs::remove_file(path).map_err(PersistenceError::Io)?;
+        // APFS does not necessarily account preallocated sparse extents on an
+        // unlinked inode. Write bounded non-secret, non-compressible bytes and
+        // verify actual allocated blocks, rather than trusting logical length.
+        let mut block = vec![0_u8; 64 * 1024];
+        for _ in 0..(RESERVE_BYTES / block.len() as u64) {
+            OsRng.fill_bytes(&mut block);
+            file.write_all(&block).map_err(PersistenceError::Io)?;
+        }
+        file.sync_all().map_err(PersistenceError::Io)?;
+        if FileExt::allocated_size(&file).map_err(PersistenceError::Io)? < RESERVE_BYTES {
+            tracing::warn!("terminal evidence reserve allocation not verified");
+            return Ok(None);
+        }
+        Ok(Some(file))
+    }
+
     pub fn new(
         directory: impl Into<PathBuf>,
         prefix: impl Into<String>,
@@ -376,7 +550,10 @@ impl CheckpointStore {
                 Ok(()) => {
                     // The final name now refers to the already-complete, fsynced
                     // inode. Persist publication before any cleanup can happen.
-                    sync_directory(&self.directory)?;
+                    if sync_directory(&self.directory).is_err() {
+                        let _ = fs::remove_file(&pending_path);
+                        return Err(PersistenceError::PublicationUncertain);
+                    }
 
                     // The final link is already committed. Pending-file cleanup is
                     // best-effort because reporting a failure after commit would
@@ -384,7 +561,12 @@ impl CheckpointStore {
                     if fs::remove_file(&pending_path).is_ok() {
                         let _ = sync_directory(&self.directory);
                     }
-                    self.prune_old_checkpoints(MAX_RETAINED_CHECKPOINTS)?;
+                    if let Err(error) = self.prune_old_checkpoints(MAX_RETAINED_CHECKPOINTS) {
+                        tracing::warn!(
+                            error_code = error.safe_error_code(),
+                            "checkpoint committed; retention cleanup failed"
+                        );
+                    }
                     return Ok((path, payload_len));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -785,6 +967,109 @@ mod tests {
         (registry, identity, device_id)
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn terminal_reserve_retries_storage_full_once_without_replaying_operation() {
+        let directory = temp_directory("terminal-reserve");
+        let store = CheckpointStore::new(&directory, "agent").unwrap();
+        let reserve = TerminalEvidenceReserve::new(&store);
+        assert!(
+            reserve.file.lock().unwrap().is_some(),
+            "test filesystem must support real reserve allocation"
+        );
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+        store.save(&serde_json::json!({"version": 1})).unwrap();
+        let mut attempts = 0;
+        let value = serde_json::json!({"version": 2});
+        reserve
+            .persist(|| {
+                attempts += 1;
+                if attempts == 1 {
+                    store
+                        .save_with_size_inner(&value, |_| {
+                            Err(std::io::ErrorKind::StorageFull.into())
+                        })
+                        .map(|(path, _)| path)
+                } else {
+                    store.save(&value)
+                }
+            })
+            .unwrap();
+        assert_eq!(attempts, 2);
+        assert!(reserve.file.lock().unwrap().is_none());
+        assert_eq!(store.load_latest::<serde_json::Value>().unwrap(), value);
+        attempts = 0;
+        let result: Result<(), _> = reserve.persist(|| {
+            attempts += 1;
+            Err(PersistenceError::Io(std::io::ErrorKind::StorageFull.into()))
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn terminal_reserve_rearm_is_rate_limited_and_never_duplicates_capacity() {
+        let directory = temp_directory("terminal-reserve-rearm");
+        let store = CheckpointStore::new(&directory, "agent").unwrap();
+        let reserve = TerminalEvidenceReserve::new(&store);
+        let now = std::time::Instant::now();
+        assert!(reserve.file.lock().unwrap().is_some());
+        assert!(!reserve.claim_rearm_attempt(now + std::time::Duration::from_secs(120)));
+        let mut attempts = 0;
+        reserve
+            .persist(|| {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(PersistenceError::Io(std::io::ErrorKind::StorageFull.into()))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap();
+        assert!(!reserve.claim_rearm_attempt(now));
+        let later = now + std::time::Duration::from_secs(61);
+        assert!(reserve.claim_rearm_attempt(later));
+        assert!(!reserve.claim_rearm_attempt(later));
+        assert!(!reserve.claim_rearm_attempt(later + std::time::Duration::from_secs(120)));
+        reserve.rearm(&store);
+        assert!(reserve.file.lock().unwrap().is_some());
+        assert!(!reserve.claim_rearm_attempt(later + std::time::Duration::from_secs(61)));
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn terminal_reserve_never_retries_uncertain_publication_or_other_errors() {
+        let directory = temp_directory("terminal-reserve-uncertain");
+        let store = CheckpointStore::new(&directory, "agent").unwrap();
+        let reserve = TerminalEvidenceReserve::new(&store);
+        assert!(reserve.file.lock().unwrap().is_some());
+        let mut attempts = 0;
+        let result: Result<(), _> = reserve.persist(|| {
+            attempts += 1;
+            Err(PersistenceError::PublicationUncertain)
+        });
+        assert!(matches!(
+            result,
+            Err(PersistenceError::PublicationUncertain)
+        ));
+        assert_eq!(attempts, 1);
+        assert!(reserve.file.lock().unwrap().is_some());
+        let result: Result<(), _> = reserve.persist(|| {
+            attempts += 1;
+            Err(PersistenceError::Io(
+                std::io::ErrorKind::PermissionDenied.into(),
+            ))
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, 2);
+        assert!(reserve.file.lock().unwrap().is_some());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn checkpoint_store_round_trips_latest_append_only_state() {
         let directory = temp_directory("checkpoint");
@@ -1050,6 +1335,241 @@ mod tests {
         }
         let (_, _, _, _, restored_evidence) = state.restore_with_terminal_evidence().unwrap();
         assert_eq!(restored_evidence, vec![evidence]);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn reserved_terminal_checkpoint_preserves_exact_shell_proof_and_replay_barrier() {
+        let directory = temp_directory("reserved-shell-proof");
+        let store = CheckpointStore::new(&directory, "agent").unwrap();
+        let reserve = TerminalEvidenceReserve::new(&store);
+        assert!(reserve.file.lock().unwrap().is_some());
+        let hub = HubIdentity::generate();
+        let trusted_hub = TrustedHubIdentity::new(hub.verifier());
+        let authority = GrantAuthority::generate();
+        let grants = GrantLedger::new(authority.verifier());
+        let mut execution = AgentExecutionGate::default();
+        let operation = OperationRef {
+            device_id: "dev-a".into(),
+            device_generation: 7,
+            operation_id: "op-reserved-shell-proof".into(),
+        };
+        execution.begin(operation.clone()).unwrap();
+        let dispatched =
+            AgentPersistentState::capture("dev-a", &trusted_hub, &grants, &execution).unwrap();
+        store.save(&dispatched).unwrap();
+        execution.finish(&operation.operation_id).unwrap();
+        let proof = AgentTerminalEvidence {
+            operation: operation.clone(),
+            capability_revision: 9,
+            capability: DeviceCapability::Shell,
+            dispatch_grant_id: "grant_reserved_shell_proof".into(),
+            terminal_state: crate::v2_m0_execution::HubOperationState::Completed,
+            evidence: ExecutionEvidence::VerifiedAgentResult,
+        };
+        let terminal = AgentPersistentState::capture_with_terminal_evidence(
+            "dev-a",
+            &trusted_hub,
+            &grants,
+            &execution,
+            std::slice::from_ref(&proof),
+        )
+        .unwrap();
+        let mut attempts = 0;
+        reserve
+            .persist(|| {
+                attempts += 1;
+                if attempts == 1 {
+                    store
+                        .save_with_size_inner(&terminal, |_| {
+                            Err(std::io::ErrorKind::StorageFull.into())
+                        })
+                        .map(|(path, _)| path)
+                } else {
+                    store.save(&terminal)
+                }
+            })
+            .unwrap();
+        assert_eq!(attempts, 2);
+        let restarted = CheckpointStore::new(&directory, "agent").unwrap();
+        let restored: AgentPersistentState = restarted.load_latest().unwrap();
+        let (_, _, _, mut restored_execution, restored_proof) =
+            restored.restore_with_terminal_evidence().unwrap();
+        assert_eq!(restored_proof, vec![proof]);
+        assert_eq!(
+            restored_execution.begin(operation),
+            Err(crate::v2_m0_execution::ExecutionError::OperationReplay)
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    // Explicit physical test: only a fresh small, separate test volume supplied
+    // by the operator. Never fill the host filesystem or the live state root.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires isolated <=512 MiB disposable volume"]
+    fn physical_terminal_reserve_under_real_enospc() {
+        use std::os::unix::fs::MetadataExt;
+        let mount = PathBuf::from(
+            std::env::var_os("CUMG_TEST_ENOSPC_VOLUME").expect("isolated volume required"),
+        );
+        assert!(mount.is_absolute());
+        assert!(fs2::total_space(&mount).unwrap() <= 512 * 1024 * 1024);
+        let parent = mount.parent().unwrap();
+        assert_ne!(
+            fs::metadata(&mount).unwrap().dev(),
+            fs::metadata(parent).unwrap().dev()
+        );
+        assert_ne!(
+            fs::metadata(&mount).unwrap().dev(),
+            fs::metadata(std::env::temp_dir()).unwrap().dev()
+        );
+        let directory = mount.join("cumg-test-state");
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let store = CheckpointStore::new(&directory, "agent").unwrap();
+        let reserve = TerminalEvidenceReserve::new(&store);
+        assert!(reserve.file.lock().unwrap().is_some());
+        let hub = HubIdentity::generate();
+        let trusted_hub = TrustedHubIdentity::new(hub.verifier());
+        let grants = GrantLedger::new(GrantAuthority::generate().verifier());
+        let mut execution = AgentExecutionGate::default();
+        let operation = OperationRef {
+            device_id: "dev-a".into(),
+            device_generation: 7,
+            operation_id: "op-physical-shell-proof".into(),
+        };
+        // Exercise a realistically larger replay ledger rather than a tiny
+        // checkpoint that APFS may still admit using metadata headroom.
+        if std::env::var_os("CUMG_TEST_LARGE_REPLAY_LEDGER").is_some() {
+            for i in 0..10_000 {
+                let id = format!("op_{i:032x}");
+                execution
+                    .begin(OperationRef {
+                        device_id: operation.device_id.clone(),
+                        device_generation: operation.device_generation,
+                        operation_id: id.clone(),
+                    })
+                    .unwrap();
+                execution.finish(&id).unwrap();
+            }
+        }
+        execution.begin(operation.clone()).unwrap();
+        store
+            .save(
+                &AgentPersistentState::capture("dev-a", &trusted_hub, &grants, &execution).unwrap(),
+            )
+            .unwrap();
+        execution.finish(&operation.operation_id).unwrap();
+        let proof = AgentTerminalEvidence {
+            operation: operation.clone(),
+            capability_revision: 9,
+            capability: DeviceCapability::Shell,
+            dispatch_grant_id: "grant_physical".into(),
+            terminal_state: crate::v2_m0_execution::HubOperationState::Completed,
+            evidence: ExecutionEvidence::VerifiedAgentResult,
+        };
+        let terminal = AgentPersistentState::capture_with_terminal_evidence(
+            "dev-a",
+            &trusted_hub,
+            &grants,
+            &execution,
+            std::slice::from_ref(&proof),
+        )
+        .unwrap();
+        let mut filler = secure_create_new(&mount.join("cumg-test-filler")).unwrap();
+        // Actual bounded writes, not sparse files; reduce block size after the
+        // first ENOSPC to exhaust any remaining allocatable data blocks.
+        let mut written = 0usize;
+        for size in [64 * 1024, 4096, 512] {
+            let mut block = vec![0_u8; size];
+            loop {
+                assert!(written <= 512 * 1024 * 1024);
+                OsRng.fill_bytes(&mut block);
+                match filler.write(&block) {
+                    Ok(n) if n > 0 => written += n,
+                    Err(error) if error.kind() == std::io::ErrorKind::StorageFull => break,
+                    other => panic!("unexpected filler write: {other:?}"),
+                }
+            }
+        }
+        let _ = filler.sync_all();
+        let pressure = crate::v2_doctor::local_storage_observation(&directory);
+        assert!(pressure["state_available_bytes"].as_u64().unwrap() < 64 * 1024 * 1024);
+        assert_eq!(pressure["historical_execution_evidence"], false);
+        let mut attempts = 0;
+        let mut initial_checkpoint_enospc = false;
+        reserve.persist(|| {
+            attempts += 1;
+            eprintln!("physical ENOSPC attempt={attempts} available_bytes={}", fs2::available_space(&directory).unwrap());
+            let result = store.save(&terminal);
+            if attempts == 1 {
+                initial_checkpoint_enospc = matches!(&result, Err(PersistenceError::Io(e)) if e.kind() == std::io::ErrorKind::StorageFull);
+            }
+            result
+        }).unwrap();
+        assert_eq!(attempts, if initial_checkpoint_enospc { 2 } else { 1 });
+        assert_eq!(
+            reserve.file.lock().unwrap().is_none(),
+            initial_checkpoint_enospc
+        );
+        if std::env::var_os("CUMG_TEST_REQUIRE_RESERVE_RELEASE").is_some() {
+            assert!(
+                initial_checkpoint_enospc,
+                "actual checkpoint ENOSPC not reproduced"
+            );
+        }
+        eprintln!(
+            "physical_terminal_proof_committed initial_checkpoint_enospc={initial_checkpoint_enospc} attempts={attempts}"
+        );
+        if initial_checkpoint_enospc {
+            // The one-shot reserve is consumed. Fill the released capacity
+            // again and prove a later write fails without changing the
+            // authoritative sequence or retrying a command.
+            let sequence = store.latest_sequence().unwrap();
+            let block = vec![0x5a; 512];
+            loop {
+                assert!(written <= 512 * 1024 * 1024);
+                match filler.write(&block) {
+                    Ok(n) if n > 0 => written += n,
+                    Err(error) if error.kind() == std::io::ErrorKind::StorageFull => break,
+                    other => panic!("unexpected second filler write: {other:?}"),
+                }
+            }
+            let mut retries = 0;
+            let failed = reserve.persist(|| {
+                retries += 1;
+                store.save(&terminal)
+            });
+            assert_eq!(retries, 1);
+            match failed {
+                Err(PersistenceError::Io(error))
+                    if error.kind() == std::io::ErrorKind::StorageFull =>
+                {
+                    assert_eq!(store.latest_sequence().unwrap(), sequence);
+                    eprintln!("physical_depleted_reserve_checkpoint_enospc=true");
+                }
+                Ok(_) if std::env::var_os("CUMG_TEST_LARGE_REPLAY_LEDGER").is_some() => {
+                    // APFS can reclaim space when the preceding commit prunes
+                    // a checkpoint. A direct durable success is not a retry.
+                    assert_eq!(store.latest_sequence().unwrap(), sequence.map(|n| n + 1));
+                    eprintln!("physical_depleted_reserve_checkpoint_enospc=false");
+                }
+                other => panic!("unexpected depleted reserve result: {other:?}"),
+            }
+        }
+        drop(filler);
+        fs::remove_file(mount.join("cumg-test-filler")).unwrap();
+        let restarted = CheckpointStore::new(&directory, "agent").unwrap();
+        let restored: AgentPersistentState = restarted.load_latest().unwrap();
+        let (_, _, _, mut restored_execution, restored_proof) =
+            restored.restore_with_terminal_evidence().unwrap();
+        assert_eq!(restored_proof, vec![proof]);
+        assert_eq!(
+            restored_execution.begin(operation),
+            Err(crate::v2_m0_execution::ExecutionError::OperationReplay)
+        );
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -1365,7 +1885,9 @@ mod tests {
             .unwrap();
 
         let current = HubPersistentState::capture(&registry, &execution);
-        for (legacy_registry_schema, legacy_capability_schema) in [(2, 2), (5, 4), (8, 6), (8, 7)] {
+        for (legacy_registry_schema, legacy_capability_schema) in
+            [(2, 2), (5, 4), (8, 6), (8, 7), (8, 8)]
+        {
             let mut fixture = current.clone();
             fixture.registry.schema_version = legacy_registry_schema;
             fixture.registry.devices[0]

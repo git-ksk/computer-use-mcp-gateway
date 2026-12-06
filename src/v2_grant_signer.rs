@@ -679,6 +679,67 @@ mod tests {
     }
 
     #[test]
+    fn storage_observation_requires_explicit_independent_signer_permission() {
+        let authority = GrantAuthority::generate();
+        let old_policy = policy("dev-test");
+        let allowed_policy = GrantSigningPolicy::from_document(GrantSigningPolicyDocument {
+            schema_version: GRANT_SIGNER_POLICY_SCHEMA_VERSION,
+            device_id: "dev-test".into(),
+            allowed_device_capabilities: vec![DeviceCapability::StorageCapacity],
+            max_grant_lifetime_ms: 30_000,
+            max_clock_skew_ms: 15_000,
+        })
+        .unwrap();
+        let request = |device: &str, capability| GrantSignRequest {
+            protocol_version: GRANT_SIGNER_PROTOCOL_VERSION,
+            device_id: device.into(),
+            device_capability: capability,
+            issued_at_ms: 1_000,
+            ttl_ms: 10_000,
+        };
+        assert!(
+            sign_request(
+                &authority,
+                &old_policy,
+                request("dev-test", DeviceCapability::StorageCapacity),
+                1_000
+            )
+            .token
+            .is_none()
+        );
+        assert!(
+            sign_request(
+                &authority,
+                &allowed_policy,
+                request("dev-test", DeviceCapability::StorageCapacity),
+                1_000
+            )
+            .token
+            .is_some()
+        );
+        assert!(
+            sign_request(
+                &authority,
+                &allowed_policy,
+                request("dev-other", DeviceCapability::StorageCapacity),
+                1_000
+            )
+            .token
+            .is_none()
+        );
+        assert!(
+            sign_request(
+                &authority,
+                &allowed_policy,
+                request("dev-test", DeviceCapability::Shell),
+                1_000
+            )
+            .token
+            .is_none()
+        );
+    }
+
+    #[test]
     fn signer_policy_is_an_independent_exact_capability_ceiling() {
         let authority = GrantAuthority::generate();
         let policy = policy("dev-test");

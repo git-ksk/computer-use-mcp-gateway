@@ -2,7 +2,7 @@
 
 > この日本語版は [`ROADMAP.md`](ROADMAP.md) の翻訳です。**英語版を canonical（正典）とし、解釈に差がある場合は英語版を優先します。**
 
-2026-10-27 時点の status: **V1 は legacy/regression surface、推奨 runtime は V2、`v0.8.0` Backend Portability & Recovery Safety が引き続き released baseline です。numbered release planning は `v0.11.0` まで設定し、unfinished な `v0.6.1` support-claim evidence track は別枠です。optional な raw-command 暗号化保存の調査（#420）は release 未割当です。**
+2026-12-06 時点の status: **V1 は legacy/regression surface、推奨 runtime は V2、`v0.9.0` Privacy-safe Auditability & Recovery Resilience が release baseline です。numbered release planning は `v0.11.0` まで設定し、unfinished な `v0.6.1` support-claim evidence track は別枠です。optional な raw-command 暗号化保存の調査（#420）は release 未割当です。**
 
 この roadmap は、現在の maintenance priority、将来の public-contract work を採用するための rule、stable 1.x contract へ進む条件を定義します。candidate feature がすべて ship するという約束ではなく、roadmap section が存在するだけで release number を割り当てることもありません。
 
@@ -34,7 +34,11 @@ completion provable?
 
 完了済みの V1/V2 implementation history と acceptance evidence は [`V1_ACCEPTANCE.md`](V1_ACCEPTANCE.md)、[`v2/STATUS.md`](v2/STATUS.md)、[`v2/acceptance/`](v2/acceptance/)、[`archive/`](archive/) に残しています。この file は V2 closeout 後も relevant な work に意図的に絞ります。
 
-## Released baseline: `0.8.x`
+## Release baseline: `0.9.x`
+
+`v0.9.0` の scope・受入証跡は [V2_090_RELEASE_SCOPE.ja.md](v2/V2_090_RELEASE_SCOPE.ja.md) に記録します。
+
+## Historical baseline: `0.8.x`
 
 `v0.8.0` が released **Backend Portability & Recovery Safety** baseline です。admitted scopeは #377 authoritative Hub pre-enqueue non-delivery settlement、#379 structured semantic-refusal remediation、#380 explicit constrained execution-environment/PATH semantics、#222 second-real-backend portability evidence を完了します。exact release scope / durable-state migration・rollback / withheld support claim は [`v2/V2_080_RELEASE_SCOPE.ja.md`](v2/V2_080_RELEASE_SCOPE.ja.md) に記録します。historical `v0.7.0` / `v0.6.0` scope は [`v2/V2_070_RELEASE_SCOPE.ja.md`](v2/V2_070_RELEASE_SCOPE.ja.md) / [`v2/V2_060_RELEASE_SCOPE.ja.md`](v2/V2_060_RELEASE_SCOPE.ja.md) に残します。
 
@@ -83,28 +87,30 @@ V1 retirement は今後の simplification candidate として妥当ですが、�
 
 ## Post-v0.6 の numbered release boundary
 
-`v0.8.0` は released / frozen の **Backend Portability & Recovery Safety** baseline です。これらのversion assignmentはscope boundaryでありcalendar promiseではありません。still-openのv0.6.1 support-claim evidence trackは独立しておりv0.7.0のprerequisiteではなく、unfinished claimをnewer releaseへ暗黙importしません。そのtrack完了がv0.7以降にadvertised support contractを新しく広げる場合は [`VERSIONING.ja.md`](VERSIONING.ja.md) に従い、obsoleteなpatch numberを強制せずappropriate later MINORへpublicationを再割当します。
+`v0.8.0` は historical / frozen の **Backend Portability & Recovery Safety** baseline です。これらのversion assignmentはscope boundaryでありcalendar promiseではありません。still-openのv0.6.1 support-claim evidence trackは独立しておりv0.7.0のprerequisiteではなく、unfinished claimをnewer releaseへ暗黙importしません。そのtrack完了がv0.7以降にadvertised support contractを新しく広げる場合は [`VERSIONING.ja.md`](VERSIONING.ja.md) に従い、obsoleteなpatch numberを強制せずappropriate later MINORへpublicationを再割当します。
 
 1. **`v0.6.1 — Support Claim Expansion` evidence track** — #139 signed-token physical dogfood、#217 cross-platform recovery parity、#228 physical Linux FIDO2 UV acceptance、final gate #346。open / withheldのままで、v0.6.0やv0.7.0を遡及拡大しません。
 2. **`v0.7.0 — Operator Ergonomics & Recovery Evidence` — released。** #342 / #295 / #304 / #289 / #290 / #347 はcomplete。詳細は [`v2/V2_070_RELEASE_SCOPE.ja.md`](v2/V2_070_RELEASE_SCOPE.ja.md)。
 3. **`v0.8.0 — Backend Portability & Recovery Safety` — released。** #377 / #379 / #380 / #222 はcomplete。詳細は [`v2/V2_080_RELEASE_SCOPE.ja.md`](v2/V2_080_RELEASE_SCOPE.ja.md)。generic provider / VM / fleet productには拡張せず、authorization / privacy / quarantine / no-auto-replay semanticsも弱めません。
-4. **`v0.9.0 — Privacy-safe Operation Auditability`** — #419 と release gate #422 で operator が読める bounded な操作目的と、既存の keyed HMAC request 比較を incident review で実用化します。single-Mac packaging/readiness と connection-loss acceptance も対象です。これは実行結果の証明ではなく inspectability 改善であり、quarantine / recovery authority / no-replay は変更しません。#420 は **v0.9.0 に含めない、将来の release 未割当のセキュリティ調査**です。
+4. **`v0.9.0 — Privacy-safe Auditability & Recovery Resilience`** — #419 の操作監査・keyed HMAC 照合、#415 の storage-pressure 時の terminal evidence 保全と typed observation、#426 の安全な continuation の設計 GO/NO-GO、release gate #422。任意 Shell の自動隔離解除・再実行・結果の推測は認めず、#420 は別の未割当研究とします。
 5. **`v0.10.0 — Legacy V1 Retirement`** — `v1_gateway`をdeliberateにretireし、V1-only upstream-blocked #14/#15もresolve/closeします。supported deploymentがV1に依存しないこと、価値の残るregression fixtureを意図的にmigrate/archiveすることをremoval条件とします。
 6. **`v0.11.0 — Hosted Hub & Handoff`** — #215、#275、#276、#277、#282、#283、#391、#353、final acceptance #284。#276/#277でreviewed Handoff dependencyとhosted operator routeを固め、#282/#283はその後並行可能、#353でhosted revision rolloutを跨ぐsecret/key rotationのfail-closed acceptanceを行い、#284をreplacement / partition / physical-Handoffのrequired final gateとします。ここを通るまでhosted supportはadvertiseしません。
 
-### v0.9.0: プライバシーを維持した incident inspectability
+### v0.9.0: プライバシーを維持した監査・復旧耐性
 
 **背景:** 2026-10-05 の `shell` dispatch が indeterminate となり、2026-10-27 に所有者が結果を確認できた一方、当時の incident record には目的ラベルも request fingerprint もありませんでした。#419 は生コマンド保存を導入せず、既存の `workflow_id` / `workflow_step_id` / `client_correlation_id` と `v2_maint compare-quarantine-request` を再利用します。
 
 - **標準:** versioned / allowlisted な intent・purpose code を保存し、operator 向けの説明に変換します。未設定は `unspecified` と明示します。LLM が入力する自由記述を ordinary audit にそのまま保存せず、ラベルを execution / settlement authority にしません。
 - **keyed request 照合:** 既存の HMAC-SHA256 を、owner-private key の provisioning / readiness / rotation runbook を含めて実運用可能にします。通常の inspection は fingerprint の有無のみ、ローカルの候補比較は `same_request` / `different_request` / `unavailable` のみ返し、鍵・HMAC値・コマンド本文は非公開です。鍵がない・世代が違う場合は `unavailable` とし、過去の未記録操作を後から補完しません。
+- **証跡保全（#415）:** ENOSPC・temp 枯渇時の authoritative terminal proof の耐久性を改善し、隔離中も bounded な typed storage observation を提供します。証拠不足時は fail closed を維持します。
+- **復旧設計（#426）:** historical settlement と将来操作の admission を分離できるか、外部副作用、containment、本人認証、永続化、no-replay の観点で独立レビューします。任意 Shell の結果不明時の隔離解除は既定で NO-GO とし、安全な限定 policy が別途承認された場合のみ実装します。NO-GO の文書化も設計ゲートの完了条件になり得ます。
 - **release gate:** 既存 client の互換性、EN/JA の security・deployment・runbook 整合、秘密情報非露出テスト、connection loss / restart 永続化、過去IDの replay 拒否、必要な schema / downgrade review、実機Mac / Product Readiness acceptance を要求します。
 
 **将来調査（#420）:** raw command のローカル暗号化保持は v0.9.0 の標準機能に含めません。threat model、本人認証での復号、鍵・保存期限・バックアップへの影響、明示的 opt-in を評価し、別の GO/NO-GO 判断を経てから version を割り当てます。
 
 ### リリース順序・Hosted 実装の境界
 
-- **v0.9.0:** #419 の監査改善だけを feature scope とし、release gate #422 の完了も必須です。`main` に既にマージされた Hosted 関連の schema / scaffold / backend の存在は、Cloud Run の support claim にはなりません。正式な packaged default、feature gate、状態互換性、migration / rollback を Product Readiness で確認します。
+- **v0.9.0:** #419・#415 の実装と #426 の設計判定を scope とし、release gate #422 の完了も必須です。`main` に既にマージされた Hosted 関連の schema / scaffold / backend の存在は、Cloud Run の support claim にはなりません。正式な packaged default、feature gate、状態互換性、migration / rollback を Product Readiness で確認します。
 - **v0.10.0:** V1 retirement は独立した互換性変更です。v0.11.0 で必要な recovery / Handoff / hosted 回帰テストを移行・保存してから、V1 fixture を削除します。
 - **v0.11.0:** 旧 v0.9.0 Hosted track の実装、完了済 Issue、未マージ PR、実環境検証履歴を維持します。post-v0.10 の最終 release candidate で PostgreSQL writer fencing、Cloud Run、Handoff、secret rotation、隔離・no-replay、物理環境の #284 acceptance を再検証し、証拠が揃ってから support claim を有効にします。historical issue/PR の旧番号は過去の計画の記録です。
 
@@ -209,7 +215,7 @@ Hosted extension は [`v2/V2_HOSTED_HANDOFF_TOPOLOGY.ja.md`](v2/V2_HOSTED_HANDOF
 すべての OPEN issue は、下記 bucket または別の explicit roadmap section のどこかに現れる必要があります。この inventory は admission / ordering を表し、すべての OPEN issue が次 release に入ることを意味しません。
 
 - **`v0.6.1 — Support Claim Expansion`:** #139 signed-token physical dogfood、#217 cross-platform recovery parity、#228 physical Linux FIDO2 UV acceptance、#346 final support-claim gate。
-- **`v0.9.0 — Privacy-safe Operation Auditability`:** #419 operator-readable な typed intent / keyed request 比較、#422 final Product Readiness と Hosted support claim の除外ゲート。
+- **`v0.9.0 — Privacy-safe Auditability & Recovery Resilience`:** #419 typed intent / keyed request 比較、#415 証跡保全と typed storage observation、#426 continuation 設計 GO/NO-GO、#422 final Product Readiness と Hosted support claim 除外。
 - **`v0.10.0 — Legacy V1 Retirement`:** #14/#15 はV1が存在する間はupstream-blockedのまま扱い、V1を拡張するのではなくdeliberateな`v1_gateway` retirementの一部としてresolve/closeします。
 - **`v0.11.0 — Hosted Hub & Handoff`:** #215 Cloud Run support gate、#275 Agent-owned Handoff topology、#276 reviewed Handoff consumer adoption、#277 hosted operator routing、#282 closed one-port ingress、#283 durable Hub state / writer-epoch fencing、#391 async PostgreSQL hosted Hub-state backend、#353 hosted secret/key rotation acceptance、#284 final replacement / partition / physical-Handoff acceptance。#407 concurrency headroom、#408 managed WSS、#409 PostgreSQL maintenance、#410 secret volume graph も必須。
 - **Post-v0.9、release 未割当の security research:** #420 ローカルでの raw command 暗号化保持は threat model と operator admission が完了するまで実装計画に含めません。

@@ -213,6 +213,11 @@ impl BackendAdapter for CuaCliAdapter {
                     DeviceCapability::ReadFile,
                 ));
             }
+            DeviceCommand::StorageCapacity => {
+                return Err(BackendAdapterError::UnsupportedCommand(
+                    DeviceCapability::StorageCapacity,
+                ));
+            }
             DeviceCommand::ListDirectory { .. } => {
                 return Err(BackendAdapterError::UnsupportedCommand(
                     DeviceCapability::ListDirectory,

@@ -23,7 +23,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 
-pub const EXECUTION_SAFETY_SCHEMA_VERSION: u16 = 15;
+pub const EXECUTION_SAFETY_SCHEMA_VERSION: u16 = 16;
+const PRE_ENQUEUE_EXECUTION_SAFETY_SCHEMA_VERSION: u16 = 15;
 const RECOVERY_TARGET_EXECUTION_SAFETY_SCHEMA_VERSION: u16 = 14;
 const MUTATION_RESUME_EXECUTION_SAFETY_SCHEMA_VERSION: u16 = 13;
 const SEMANTIC_CONSTRAINT_EXECUTION_SAFETY_SCHEMA_VERSION: u16 = 12;
@@ -654,11 +655,51 @@ pub struct DesktopQuarantine {
     pub since_ms: u64,
 }
 
+/// Closed, versioned caller intent. Never execution or settlement authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationPurposeV1 {
+    #[default]
+    Unspecified,
+    DiskCapacityCheck,
+    RepositoryInspection,
+    BuildValidation,
+    TestExecution,
+    DeploymentChange,
+    Other,
+}
+
+impl OperationPurposeV1 {
+    pub const VALUES: &'static [&'static str] = &[
+        "unspecified",
+        "disk_capacity_check",
+        "repository_inspection",
+        "build_validation",
+        "test_execution",
+        "deployment_change",
+        "other",
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unspecified => "unspecified",
+            Self::DiskCapacityCheck => "disk_capacity_check",
+            Self::RepositoryInspection => "repository_inspection",
+            Self::BuildValidation => "build_validation",
+            Self::TestExecution => "test_execution",
+            Self::DeploymentChange => "deployment_change",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// Untrusted caller-supplied workflow correlation metadata. These fields are
 /// bounded opaque audit labels only: they never authorize admission, replay,
 /// quarantine resolution, or proof of completion.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct OperationAuditMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_purpose: Option<OperationPurposeV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -673,7 +714,8 @@ impl OperationAuditMetadata {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.workflow_id.is_none()
+        self.operation_purpose.is_none()
+            && self.workflow_id.is_none()
             && self.workflow_step_id.is_none()
             && self.client_correlation_id.is_none()
     }
@@ -3005,13 +3047,33 @@ impl AuthoritativeOperationController {
                         | ExecutionEvidence::HubOutboundClosedBeforeEnqueue
                 )
             });
-        if target_schema_version < EXECUTION_SAFETY_SCHEMA_VERSION
+        if target_schema_version < PRE_ENQUEUE_EXECUTION_SAFETY_SCHEMA_VERSION
             && has_v15_hub_pre_enqueue_non_delivery_state
+        {
+            return Err(ExecutionError::InvalidSnapshot);
+        }
+        if target_schema_version < EXECUTION_SAFETY_SCHEMA_VERSION
+            && snapshot
+                .operations
+                .iter()
+                .any(|record| record.audit.operation_purpose.is_some())
         {
             return Err(ExecutionError::InvalidSnapshot);
         }
         match target_schema_version {
             EXECUTION_SAFETY_SCHEMA_VERSION => Ok(snapshot),
+            PRE_ENQUEUE_EXECUTION_SAFETY_SCHEMA_VERSION => {
+                for record in &mut snapshot.operations {
+                    if let Some(receipt) = &mut record.receipt {
+                        receipt.schema_version = PRE_ENQUEUE_EXECUTION_SAFETY_SCHEMA_VERSION;
+                    }
+                }
+                for archived in &mut snapshot.recoveries {
+                    archived.receipt.schema_version = PRE_ENQUEUE_EXECUTION_SAFETY_SCHEMA_VERSION;
+                }
+                snapshot.schema_version = PRE_ENQUEUE_EXECUTION_SAFETY_SCHEMA_VERSION;
+                Ok(snapshot)
+            }
             RECOVERY_TARGET_EXECUTION_SAFETY_SCHEMA_VERSION => {
                 for record in &mut snapshot.operations {
                     if let Some(receipt) = &mut record.receipt {
@@ -3364,8 +3426,17 @@ impl AuthoritativeOperationController {
                 | SEMANTIC_CONSTRAINT_EXECUTION_SAFETY_SCHEMA_VERSION
                 | MUTATION_RESUME_EXECUTION_SAFETY_SCHEMA_VERSION
                 | RECOVERY_TARGET_EXECUTION_SAFETY_SCHEMA_VERSION
+                | PRE_ENQUEUE_EXECUTION_SAFETY_SCHEMA_VERSION
                 | EXECUTION_SAFETY_SCHEMA_VERSION
         ) {
+            return Err(ExecutionError::InvalidSnapshot);
+        }
+        if snapshot.schema_version < EXECUTION_SAFETY_SCHEMA_VERSION
+            && snapshot
+                .operations
+                .iter()
+                .any(|record| record.audit.operation_purpose.is_some())
+        {
             return Err(ExecutionError::InvalidSnapshot);
         }
         if snapshot.schema_version < AUDIT_EXECUTION_SAFETY_SCHEMA_VERSION
@@ -3428,7 +3499,7 @@ impl AuthoritativeOperationController {
         {
             return Err(ExecutionError::InvalidSnapshot);
         }
-        if snapshot.schema_version < EXECUTION_SAFETY_SCHEMA_VERSION
+        if snapshot.schema_version < PRE_ENQUEUE_EXECUTION_SAFETY_SCHEMA_VERSION
             && (snapshot.operations.iter().any(|record| {
                 record.receipt.as_ref().is_some_and(|receipt| {
                     matches!(
@@ -4947,6 +5018,7 @@ mod tests {
         };
         let fingerprint = fingerprint_shell_request(secret, &request).unwrap();
         let audit = OperationAuditMetadata {
+            operation_purpose: Some(OperationPurposeV1::BuildValidation),
             workflow_id: Some("wf_release_42".into()),
             workflow_step_id: Some("step_verify".into()),
             client_correlation_id: Some("client_abc123".into()),
@@ -4974,7 +5046,25 @@ mod tests {
 
         let snapshot = ledger.snapshot_for_restart();
         assert_eq!(snapshot.schema_version, EXECUTION_SAFETY_SCHEMA_VERSION);
+        assert!(
+            ledger
+                .snapshot_for_restart_compatible_with(PRE_ENQUEUE_EXECUTION_SAFETY_SCHEMA_VERSION)
+                .is_err()
+        );
+        let mut forged_old = snapshot.clone();
+        forged_old.schema_version = PRE_ENQUEUE_EXECUTION_SAFETY_SCHEMA_VERSION;
+        assert!(
+            AuthoritativeOperationController::restore_after_restart(
+                AdmissionLimits {
+                    max_global_active: 1,
+                    max_queued_per_device: 8
+                },
+                forged_old
+            )
+            .is_err()
+        );
         let encoded = serde_json::to_string(&snapshot).unwrap();
+        assert!(encoded.contains("build_validation"));
         assert!(encoded.contains("wf_release_42"));
         assert!(!encoded.contains("super-sensitive-command-marker"));
         assert!(!encoded.contains("/private/sensitive-cwd"));
@@ -5029,6 +5119,7 @@ mod tests {
                 DeviceCapability::Shell,
                 OperationAdmissionMetadata {
                     audit: OperationAuditMetadata {
+                        operation_purpose: None,
                         workflow_id: Some("wf_v3".into()),
                         workflow_step_id: None,
                         client_correlation_id: None,
@@ -6521,6 +6612,7 @@ mod tests {
                 DeviceCapability::Shell,
                 OperationAdmissionMetadata {
                     audit: OperationAuditMetadata {
+                        operation_purpose: None,
                         workflow_id: Some("wf-v3".into()),
                         workflow_step_id: None,
                         client_correlation_id: None,
@@ -6735,6 +6827,7 @@ mod tests {
             DeviceCapability::Screenshot,
             DeviceCapability::ReadFile,
             DeviceCapability::ListDirectory,
+            DeviceCapability::StorageCapacity,
             DeviceCapability::ListWindows,
             DeviceCapability::InspectWindow,
             DeviceCapability::VerifyUiState,

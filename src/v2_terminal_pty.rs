@@ -924,10 +924,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn expired_pty_is_reaped_and_session_slot_can_be_reused() {
-        let program = Path::new("/bin/cat");
-        if !program.exists() {
+        let Ok(program) = fs::canonicalize("/bin/cat") else {
             return;
-        }
+        };
+        let program = program.as_path();
         let mut manager = TerminalPtyManager::default();
         let binding = manager.spawn(config(program, Path::new("/tmp"))).unwrap();
         manager.session.as_mut().unwrap().created_at =
@@ -1100,10 +1100,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn real_pty_is_single_session_bounded_and_human_period_output_is_not_replayed_to_agent() {
-        let program = Path::new("/bin/cat");
-        if !program.exists() {
+        let Ok(program) = fs::canonicalize("/bin/cat") else {
             return;
-        }
+        };
+        let program = program.as_path();
         let mut manager = TerminalPtyManager::default();
         let binding = manager.spawn(config(program, Path::new("/tmp"))).unwrap();
         assert_eq!(binding.generation(), 1);

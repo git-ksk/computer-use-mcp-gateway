@@ -50,7 +50,9 @@ use crate::v2_m1_grpc::{
     decode_hub_frame, encode_agent_frame, proto::agent_control_client::AgentControlClient,
 };
 use crate::v2_m1_keys::AgentProvisionedMaterial;
-use crate::v2_m1_persistence::{AgentPersistentState, CheckpointStore, PersistenceError};
+use crate::v2_m1_persistence::{
+    AgentPersistentState, CheckpointStore, PersistenceError, TerminalEvidenceReserve,
+};
 use crate::v2_m1_process::{
     CapturedProcessOutput, ProcessCancellation, ProcessError, ProcessExecutor, ProcessPolicy,
     ProcessUnprovenStage,
@@ -238,6 +240,7 @@ pub struct AgentService {
     terminal_evidence: VecDeque<AgentTerminalEvidence>,
     backend_execution_receipts: VecDeque<BackendExecutionReceipt>,
     checkpoint: CheckpointStore,
+    terminal_evidence_reserve: Arc<TerminalEvidenceReserve>,
 }
 
 fn reconcile_grant_verifiers(grants: &mut GrantLedger, material: &AgentProvisionedMaterial) {
@@ -404,6 +407,7 @@ impl AgentService {
                 return Err(AgentServiceError::BrowserDownloadStagingStartup(error));
             }
         };
+        let terminal_evidence_reserve = Arc::new(TerminalEvidenceReserve::new(&checkpoint));
         let service = Self {
             config,
             material,
@@ -425,6 +429,7 @@ impl AgentService {
             terminal_evidence,
             backend_execution_receipts,
             checkpoint,
+            terminal_evidence_reserve,
         };
         // Establish a baseline checkpoint before accepting any command.
         service.persist_state()?;
@@ -468,6 +473,18 @@ impl AgentService {
     }
 
     fn persist_state(&self) -> Result<(), AgentServiceError> {
+        self.persist_state_inner(false)
+    }
+
+    fn persist_terminal_state(&self, operation_id: &str) -> Result<(), AgentServiceError> {
+        let has_proof = self
+            .terminal_evidence
+            .iter()
+            .any(|entry| entry.operation.operation_id == operation_id);
+        self.persist_state_inner(has_proof)
+    }
+
+    fn persist_state_inner(&self, terminal_proof: bool) -> Result<(), AgentServiceError> {
         let terminal_evidence: Vec<_> = self.terminal_evidence.iter().cloned().collect();
         let backend_execution_receipts: Vec<_> = self
             .backend_execution_receipts
@@ -492,7 +509,13 @@ impl AgentService {
             record_agent_persistence_failure(&self.config.device_id, &error);
             AgentServiceError::Persistence(error)
         })?;
-        if let Err(error) = self.checkpoint.save(&state) {
+        let result = if terminal_proof {
+            self.terminal_evidence_reserve
+                .persist(|| self.checkpoint.save(&state))
+        } else {
+            self.checkpoint.save(&state)
+        };
+        if let Err(error) = result {
             record_agent_persistence_failure(&self.config.device_id, &error);
             return Err(AgentServiceError::Persistence(error));
         }
@@ -507,6 +530,7 @@ impl AgentService {
             DeviceCapability::ManagedJobObserve,
             DeviceCapability::ReadFile,
             DeviceCapability::ListDirectory,
+            DeviceCapability::StorageCapacity,
         ];
         if self.workspace_mutation.is_some() {
             supported.push(DeviceCapability::WriteWorkspaceFile);
@@ -869,6 +893,7 @@ impl AgentService {
         let mut pending_backend_session_ends = VecDeque::<RemoteBackendSessionEnd>::new();
         let mut recovery_poll = tokio::time::interval(Duration::from_millis(250));
         recovery_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut reserve_rearm_worker: Option<tokio::task::JoinHandle<()>> = None;
         let mut pending_recovery_request: Option<RecoveryAuthorization> = None;
         let mut last_recovery_warning: Option<(RecoveryPhase, [u8; 32])> = None;
 
@@ -936,6 +961,19 @@ impl AgentService {
                             "Hub heartbeat acknowledgement deadline expired"
                         );
                         return Ok(SessionExit::Reconnect);
+                    }
+                    if reserve_rearm_worker.as_ref().is_some_and(|worker| worker.is_finished()) {
+                        if let Some(worker) = reserve_rearm_worker.take() {
+                            let _ = worker.await;
+                        }
+                    }
+                    if active.is_none() && pending_heartbeat.is_none()
+                        && reserve_rearm_worker.is_none()
+                        && self.terminal_evidence_reserve.claim_rearm_attempt(std::time::Instant::now())
+                    {
+                        let reserve = self.terminal_evidence_reserve.clone();
+                        let checkpoint = self.checkpoint.clone();
+                        reserve_rearm_worker = Some(tokio::task::spawn_blocking(move || reserve.rearm(&checkpoint)));
                     }
                     if pending_heartbeat.is_none() {
                         heartbeat_sequence = heartbeat_sequence.saturating_add(1);
@@ -1026,7 +1064,7 @@ impl AgentService {
                             // Persist both the replay tombstone and payload-free terminal proof
                             // before attempting result delivery. A lost transport can therefore
                             // recover evidence without re-executing the operation.
-                            self.persist_state()?;
+                            self.persist_terminal_state(&completion.operation_id)?;
                             let result = CommandResultEnvelope {
                                 schema_version: CONTROL_SCHEMA_VERSION,
                                 device_id: session.device_id.clone(),
@@ -1051,7 +1089,7 @@ impl AgentService {
                             )?;
                             // Receipt provenance and the derived #124 terminal proof are
                             // committed in one Agent checkpoint before transport churn.
-                            self.persist_state()?;
+                            self.persist_terminal_state(&completion.operation_id)?;
                             tracing::info!(
                                 event = "v2_agent_backend_receipt_committed",
                                 operation_id = %completion.operation_id,
@@ -1486,7 +1524,7 @@ impl AgentService {
                                                     &terminal,
                                                     &device_result,
                                                 )?;
-                                                self.persist_state()?;
+                                                self.persist_terminal_state(&operation_id)?;
                                                 send_terminal_result(
                                                     &self.material.device_identity,
                                                     &hello,
@@ -1519,7 +1557,7 @@ impl AgentService {
                                                     &terminal,
                                                     &device_result,
                                                 )?;
-                                                self.persist_state()?;
+                                                self.persist_terminal_state(&operation_id)?;
                                                 send_terminal_result(
                                                     &self.material.device_identity,
                                                     &hello,
@@ -1554,7 +1592,7 @@ impl AgentService {
                                             &terminal,
                                             &device_result,
                                         )?;
-                                        self.persist_state()?;
+                                        self.persist_terminal_state(&operation_id)?;
                                         send_terminal_result(
                                             &self.material.device_identity,
                                             &hello,
@@ -2007,6 +2045,23 @@ impl AgentService {
                                         .await
                                         .map_err(|_| AgentOperationError::WorkerPanicked)
                                         .and_then(|result| result.map_err(AgentOperationError::Filesystem));
+                                        let _ = done.send(OperationCompletion {
+                                            operation_id: worker_operation_id,
+                                            device_generation: worker_generation,
+                                            outcome: AgentOperationOutcome::Result(result),
+                                        }).await;
+                                    });
+                                    ActiveCancellation::None
+                                }
+                                DeviceCommand::StorageCapacity => {
+                                    let state = self.config.state_dir.clone();
+                                    tokio::spawn(async move {
+                                        let result = tokio::task::spawn_blocking(move || {
+                                            DeviceResult::StorageCapacity {
+                                                state_available_bytes: fs2::available_space(&state).ok(),
+                                                temp_available_bytes: fs2::available_space(std::env::temp_dir()).ok(),
+                                            }
+                                        }).await.map_err(|_| AgentOperationError::WorkerPanicked);
                                         let _ = done.send(OperationCompletion {
                                             operation_id: worker_operation_id,
                                             device_generation: worker_generation,
@@ -4328,7 +4383,9 @@ mod tests {
             .map(|offset| start + offset)
             .unwrap();
         let block = &source[start..end];
-        let persist = block.find("self.persist_state()?").unwrap();
+        let persist = block
+            .find("self.persist_terminal_state(&completion.operation_id)?")
+            .unwrap();
         let send = block
             .find("send_agent(&outbound_tx, AgentToHub::Result(signed)).await?")
             .unwrap();

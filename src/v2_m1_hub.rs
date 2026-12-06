@@ -6043,6 +6043,7 @@ mod tests {
     struct AsyncMemoryHubStateStore {
         inner: crate::v2_hub_state_store::MemoryHubStateStore,
         fail_next_ambiguous_commit: Arc<AtomicBool>,
+        fail_next_storage_full_commit: Arc<AtomicBool>,
     }
 
     impl AsyncMemoryHubStateStore {
@@ -6077,6 +6078,14 @@ mod tests {
             lease: HubWriterLease,
             state: &HubPersistentState,
         ) -> Result<crate::v2_hub_state_store::DurableHubState, HubStateStoreError> {
+            if self
+                .fail_next_storage_full_commit
+                .swap(false, Ordering::AcqRel)
+            {
+                return Err(HubStateStoreError::Persistence(PersistenceError::Io(
+                    std::io::ErrorKind::StorageFull.into(),
+                )));
+            }
             let committed = self.inner.compare_and_commit(lease, state)?;
             if self
                 .fail_next_ambiguous_commit
@@ -6639,6 +6648,146 @@ mod tests {
             Err(tokio::sync::mpsc::error::TryRecvError::Empty)
         ));
         assert!(hub_a.inner.writer_fenced.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn signed_shell_reconciliation_storage_full_never_clears_live_or_durable_quarantine() {
+        use crate::v2_execution_safety::AgentTerminalEvidence;
+        use crate::v2_m0_transport::build_remote_reconciliation_report;
+        let store = Arc::new(AsyncMemoryHubStateStore::default());
+        let device = DeviceIdentity::generate();
+        let hub_identity = HubIdentity::generate();
+        let (hub, handle) = SingleDeviceHub::new_with_async_state_store(
+            hosted_test_config("reconcile-storage-full"),
+            HubProvisionedMaterial {
+                hub_identity: hub_identity.clone(),
+                grant_signer: GrantAuthority::generate().into(),
+                device_verifier: device.verifying_key(),
+                device_rotation: None,
+            },
+            store.clone(),
+        )
+        .await
+        .unwrap();
+        let device_id = handle.device_id().to_owned();
+        let capabilities = CapabilityAdvertisement {
+            backend: "fixture".into(),
+            backend_version: "1".into(),
+            platform: "test".into(),
+            capability_schema_version: crate::v2_m0::CAPABILITY_SCHEMA_VERSION,
+            revision: 1,
+            supported: vec![DeviceCapability::Shell],
+        };
+        let hello = AgentHello::new(device_id.clone(), capabilities.clone());
+        let challenge = hub_identity.challenge(&hello).unwrap();
+        let operation = OperationRef {
+            device_id: device_id.clone(),
+            device_generation: 1,
+            operation_id: "op-reconcile-storage-full".into(),
+        };
+        let owner = OperationOwner::local_hub();
+        let binding = OperationDispatchBinding::new(1, "grant-reconcile-storage-full").unwrap();
+        {
+            let mut persistent = handle.inner.persistent.lock().await;
+            persistent
+                .registry
+                .connect(&device_id, capabilities.clone())
+                .unwrap();
+            persistent
+                .execution
+                .prepare(operation.clone(), owner.clone(), DeviceCapability::Shell, 1)
+                .unwrap();
+            persistent
+                .execution
+                .mark_dispatched_with_binding(
+                    &operation.operation_id,
+                    &owner,
+                    1,
+                    Some(binding.clone()),
+                    2,
+                )
+                .unwrap();
+            persistent
+                .execution
+                .mark_connection_lost(&operation.operation_id, 3)
+                .unwrap();
+            persistent
+                .registry
+                .connect(&device_id, capabilities)
+                .unwrap();
+            persist_locked(&handle.inner, &mut persistent)
+                .await
+                .unwrap();
+        }
+        let report = build_remote_reconciliation_report(
+            &device,
+            &hello,
+            &challenge,
+            2,
+            vec![AgentTerminalEvidence {
+                operation: operation.clone(),
+                capability_revision: binding.capability_revision,
+                capability: DeviceCapability::Shell,
+                dispatch_grant_id: binding.grant_id,
+                terminal_state: HubOperationState::Completed,
+                evidence: ExecutionEvidence::VerifiedAgentResult,
+            }],
+        )
+        .unwrap();
+        let original = store.inner.load_current().unwrap().unwrap();
+        store
+            .fail_next_storage_full_commit
+            .store(true, Ordering::Release);
+        assert!(
+            matches!(hub.handle_reconciliation_report(report.clone(), &hello, &challenge, 2).await,
+            Err(HubServiceError::StateStore(HubStateStoreError::Persistence(PersistenceError::Io(error))))
+                if error.kind() == std::io::ErrorKind::StorageFull)
+        );
+        assert_eq!(
+            store.inner.load_current().unwrap().unwrap().lease(),
+            original.lease()
+        );
+        {
+            let persistent = handle.inner.persistent.lock().await;
+            assert_eq!(
+                persistent.execution.state(&operation.operation_id),
+                Some(HubOperationState::Indeterminate)
+            );
+            assert_eq!(
+                persistent
+                    .execution
+                    .quarantine(&device_id)
+                    .unwrap()
+                    .operation_id,
+                operation.operation_id
+            );
+            assert!(persistent.execution.auto_resolutions().is_empty());
+        }
+        let restored = original
+            .state
+            .restore(AdmissionLimits {
+                max_global_active: 1,
+                max_queued_per_device: 1,
+            })
+            .unwrap()
+            .1;
+        assert_eq!(
+            restored.state(&operation.operation_id),
+            Some(HubOperationState::Indeterminate)
+        );
+        assert!(restored.quarantine(&device_id).is_some());
+        // The same signed proof, not the Shell operation, can be re-evaluated
+        // after storage returns. Only successful durable commit clears fencing.
+        hub.handle_reconciliation_report(report, &hello, &challenge, 2)
+            .await
+            .unwrap();
+        let persistent = handle.inner.persistent.lock().await;
+        assert_eq!(
+            persistent.execution.state(&operation.operation_id),
+            Some(HubOperationState::Completed)
+        );
+        assert!(persistent.execution.quarantine(&device_id).is_none());
+        assert_eq!(persistent.execution.auto_resolutions().len(), 1);
     }
 
     #[tokio::test]

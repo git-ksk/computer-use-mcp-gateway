@@ -30,8 +30,8 @@ use crate::{
     v2_ephemeral_data_refs::DEFAULT_MAX_AGENT_EPHEMERAL_READ_BYTES,
     v2_execution_safety::{
         ExecutionEvidence, MAX_RECOVERY_TARGET_TEXT_BYTES, OperationAdmissionMetadata,
-        OperationAuditMetadata, OperationEvidenceEnvelope, OperationOwner, OperationRecoveryTarget,
-        OperationRequestFingerprint, RecoverableOperationResult,
+        OperationAuditMetadata, OperationEvidenceEnvelope, OperationOwner, OperationPurposeV1,
+        OperationRecoveryTarget, OperationRequestFingerprint, RecoverableOperationResult,
         SemanticConstraintAdmissionEvidence, fingerprint_pointer_click_request,
         fingerprint_process_request, fingerprint_shell_request, recovery_target_for_command,
         text_input_evidence_envelope,
@@ -139,6 +139,7 @@ const TOOL_GET_OPERATION: &str = "get_operation";
 const TOOL_CUMG_STATUS: &str = "cumg_status";
 const TOOL_READ_FILE: &str = "read_file";
 const TOOL_LIST_DIRECTORY: &str = "list_directory";
+const TOOL_STORAGE_CAPACITY: &str = "storage_capacity";
 const TOOL_WRITE_WORKSPACE_FILE: &str = "write_workspace_file";
 const TOOL_LIST_WINDOWS: &str = "list_windows";
 const TOOL_LAUNCH_APPLICATION: &str = "launch_application";
@@ -2701,6 +2702,9 @@ impl V2NorthboundMcp {
             quarantine_present: self.hub.desktop_quarantine().await.is_some(),
         };
         apply_gateway_live_status(&mut report, &live);
+        report.runtime.audit_key_live = crate::v2_operator_status::AuditKeyLiveStatus::from_secret(
+            self.request_fingerprint_secret.as_deref(),
+        );
         let payload = serde_json::to_value(report)
             .map_err(|_| McpError::internal_error("CUMG status serialization failed", None))?;
         Ok(CallToolResult::success(vec![ContentBlock::text(payload.to_string())]).into())
@@ -2947,7 +2951,7 @@ impl ServerHandler for V2NorthboundMcp {
         let mut info = ServerInfo::default();
         info.capabilities = ServerCapabilities::builder().enable_tools().build();
         info.instructions = Some(
-            "Authenticated single-device V2 Hub. Device capabilities are authorized independently from OAuth scopes."
+            "Authenticated single-device V2 Hub. Device capabilities are authorized independently from OAuth scopes. Prefer storage_capacity (no arguments) for state/temp capacity checks when authorized; it is an observation, never historical proof. For effectful tools, provide optional operation_purpose from the advertised enum, e.g. repository_inspection, build_validation, test_execution or deployment_change. Never put secrets or command text in audit labels. Purpose is caller intent only, not authorization, execution proof or safe retry."
                 .into(),
         );
         info
@@ -3684,6 +3688,15 @@ impl ServerHandler for V2NorthboundMcp {
                     offset: args.offset,
                     max_bytes: args.max_bytes,
                 })
+            }
+            TOOL_STORAGE_CAPACITY => {
+                if arguments.as_ref().is_some_and(|args| !args.is_empty()) {
+                    return Err(McpError::invalid_params(
+                        "storage_capacity takes no arguments",
+                        None,
+                    ));
+                }
+                Ok(DeviceCommand::StorageCapacity)
             }
             TOOL_LIST_DIRECTORY => {
                 let args: ListDirectoryArgs = parse_arguments(arguments)?;
@@ -4808,6 +4821,7 @@ fn tool_capability(name: &str) -> Option<DeviceCapability> {
         }
         TOOL_READ_FILE => Some(DeviceCapability::ReadFile),
         TOOL_LIST_DIRECTORY => Some(DeviceCapability::ListDirectory),
+        TOOL_STORAGE_CAPACITY => Some(DeviceCapability::StorageCapacity),
         TOOL_WRITE_WORKSPACE_FILE => Some(DeviceCapability::WriteWorkspaceFile),
         TOOL_LIST_WINDOWS => Some(DeviceCapability::ListWindows),
         TOOL_LAUNCH_APPLICATION => Some(DeviceCapability::LaunchApplication),
@@ -5378,6 +5392,11 @@ fn all_tools() -> Vec<Tool> {
         )
         .with_annotations(ToolAnnotations::new().read_only(true)),
         Tool::new(
+            TOOL_STORAGE_CAPACITY,
+            "Read available bytes on the Agent state and temporary filesystems. No paths or writes; null means unavailable. Current observation only, not historical execution evidence.",
+            object_schema(vec![], &[]),
+        ).with_annotations(ToolAnnotations::new().read_only(true)),
+        Tool::new(
             TOOL_LIST_DIRECTORY,
             "List a deterministic bounded page from a directory under an Agent-approved filesystem root. Pass the prior next_cursor as after to continue. Pagination is stateless and assumes directory contents remain stable between calls; oversized scans fail closed.",
             object_schema(
@@ -5687,6 +5706,11 @@ fn all_tools() -> Vec<Tool> {
         if capability.is_some_and(capability_accepts_audit) {
             let schema = Arc::make_mut(&mut tool.input_schema);
             if let Some(Value::Object(properties)) = schema.get_mut("properties") {
+                properties.insert("operation_purpose".into(), json!({
+                    "type": "string",
+                    "enum": OperationPurposeV1::VALUES,
+                    "description": "Optional v1 caller intent, not proof of execution, read-only status, or recovery authority. Never include command text or secrets."
+                }));
                 properties.insert("workflow_id".into(), audit_correlation_id_schema());
                 properties.insert("workflow_step_id".into(), audit_correlation_id_schema());
                 properties.insert(
@@ -6998,6 +7022,13 @@ fn extract_audit_metadata(
         return Ok(OperationAuditMetadata::empty());
     };
     let mut audit = OperationAuditMetadata::empty();
+    if let Some(value) = arguments.remove("operation_purpose") {
+        let purpose: OperationPurposeV1 = serde_json::from_value(value)
+            .map_err(|_| McpError::invalid_params("Invalid operation purpose", None))?;
+        if purpose != OperationPurposeV1::Unspecified {
+            audit.operation_purpose = Some(purpose);
+        }
+    }
     audit.workflow_id = take_audit_string(arguments, "workflow_id")?;
     audit.workflow_step_id = take_audit_string(arguments, "workflow_step_id")?;
     audit.client_correlation_id = take_audit_string(arguments, "client_correlation_id")?;
@@ -7137,6 +7168,10 @@ mod tests {
                 runtime_pairing: RuntimePairingStatus::Compatible,
                 operator_tooling: OperatorToolingStatus::Compatible,
                 checkpoint_reader_compatibility: CheckpointReaderCompatibility::Compatible,
+                audit_key_file: crate::v2_operator_status::AuditKeyFileStatus::ConfiguredFileValid,
+                audit_key_live: crate::v2_operator_status::AuditKeyLiveStatus::Unknown,
+                local_agent_state_storage: crate::v2_operator_status::LocalStoragePressure::Normal,
+                local_temp_storage: crate::v2_operator_status::LocalStoragePressure::Normal,
             },
             maintenance: MaintenanceSummary {
                 status: MaintenanceOperatorStatus::None,
@@ -7442,6 +7477,41 @@ mod tests {
             wrong.build_policy("https://auth.example", "dev-a"),
             Err(NorthboundPolicyError::DeviceMismatch)
         ));
+    }
+
+    #[test]
+    fn storage_capacity_requires_exact_grant_and_has_no_path_arguments() {
+        let principal = AuthenticatedClientPrincipal::new("https://auth.example", "u1").unwrap();
+        let mut policy = ClientAuthorizationPolicy::default();
+        policy.allow_device_capability(&principal, "dev-a", DeviceCapability::ReadFile);
+        assert!(
+            policy
+                .authorize_device_capability(&principal, "dev-a", DeviceCapability::StorageCapacity)
+                .is_err()
+        );
+        policy.allow_device_capability(&principal, "dev-a", DeviceCapability::StorageCapacity);
+        assert!(
+            policy
+                .authorize_device_capability(&principal, "dev-a", DeviceCapability::StorageCapacity)
+                .is_ok()
+        );
+        assert!(
+            policy
+                .authorize_device_capability(&principal, "dev-b", DeviceCapability::StorageCapacity)
+                .is_err()
+        );
+        assert!(
+            policy
+                .authorize_device_capability(&principal, "dev-a", DeviceCapability::Shell)
+                .is_err()
+        );
+        let tool = all_tools()
+            .into_iter()
+            .find(|tool| tool.name.as_ref() == TOOL_STORAGE_CAPACITY)
+            .unwrap();
+        let schema = serde_json::to_value(&tool.input_schema).unwrap();
+        assert_eq!(schema["properties"], json!({}));
+        assert_eq!(schema["additionalProperties"], false);
     }
 
     #[test]
@@ -8092,6 +8162,17 @@ mod tests {
         assert!(wire.contains("control_plane_unavailable"));
         assert!(wire.contains("live_quarantine_count"));
         assert!(wire.contains("inspect_doctor"));
+        assert!(wire.contains("not_configured"));
+        let loaded = service.clone().with_request_fingerprint_secret(
+            b"fixture-secret-not-for-status-output-012345".as_slice(),
+        );
+        let loaded_wire = match loaded.cumg_status(&principal).await.unwrap() {
+            CallToolResponse::Complete(result) => serde_json::to_string(&result).unwrap(),
+            other => panic!("unexpected status response: {other:?}"),
+        };
+        assert!(loaded_wire.contains("loaded"));
+        assert!(!loaded_wire.contains("fixture-secret-not-for-status-output"));
+        assert!(loaded.cumg_status(&other).await.is_err());
         for forbidden in [
             "operation_id",
             "argv",
@@ -8504,6 +8585,7 @@ mod tests {
             ),
             (TOOL_READ_FILE, DeviceCapability::ReadFile),
             (TOOL_LIST_DIRECTORY, DeviceCapability::ListDirectory),
+            (TOOL_STORAGE_CAPACITY, DeviceCapability::StorageCapacity),
             (
                 TOOL_WRITE_WORKSPACE_FILE,
                 DeviceCapability::WriteWorkspaceFile,
@@ -8777,6 +8859,8 @@ mod tests {
                 schema.contains("client_correlation_id"),
                 "missing client_correlation_id on {name}"
             );
+            assert!(schema.contains("operation_purpose"));
+            assert!(schema.contains("disk_capacity_check"));
             assert!(schema.contains("^[A-Za-z0-9_.:-]+$"));
         }
         for name in [
@@ -8794,6 +8878,7 @@ mod tests {
                 !schema.contains("workflow_id"),
                 "audit label leaked onto {name}"
             );
+            assert!(!schema.contains("operation_purpose"));
         }
     }
 
@@ -8805,6 +8890,7 @@ mod tests {
                 "workflow_id": "wf_release_42",
                 "workflow_step_id": "step_verify",
                 "client_correlation_id": "corr_7",
+                "operation_purpose": "test_execution",
                 "command": "echo bounded",
                 "cwd": "/tmp",
                 "env": {},
@@ -8818,6 +8904,24 @@ mod tests {
         assert_eq!(audit.workflow_id.as_deref(), Some("wf_release_42"));
         assert_eq!(audit.workflow_step_id.as_deref(), Some("step_verify"));
         assert_eq!(audit.client_correlation_id.as_deref(), Some("corr_7"));
+        assert_eq!(
+            audit.operation_purpose,
+            Some(OperationPurposeV1::TestExecution)
+        );
+        for value in [
+            json!("raw-secret-value"),
+            json!(null),
+            json!(123),
+            json!("ディスク"),
+        ] {
+            let mut invalid = Some(
+                json!({"operation_purpose": value})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            );
+            assert!(extract_audit_metadata(&mut invalid).is_err());
+        }
         let parsed: ShellArgs = parse_arguments(arguments).unwrap();
         assert_eq!(parsed.command, "echo bounded");
 
