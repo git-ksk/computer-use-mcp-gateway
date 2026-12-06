@@ -40,7 +40,7 @@ provisioning/
     northbound-policy.json
 ```
 
-Secret files must be owner-private. The installer never creates or guesses these authorities.
+Secret files must be owner-private. The installer never creates or guesses these authorities. The installer separately creates a fresh owner-private 256-bit audit HMAC key (not an authorization identity) at `v2/secrets/audit-fingerprint.key` for new installations. It refuses to overwrite an existing key. The Hub plist references only its path. Preserve this key in owner-private backups; never print or commit its contents. The reviewed single-Mac upgrade prepares the key after services stop and the old Hub plist is backed up. It preserves valid configured keys, reuses a valid key from an interrupted attempt, and refuses invalid keys rather than rotating them. The key is retained across rollback; the old plist is restored by pre-install rollback. Do not infer candidate comparison readiness from an older runtime.
 
 Run a non-activating readiness check first:
 

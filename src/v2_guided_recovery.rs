@@ -389,6 +389,7 @@ mod tests {
         IncidentBrief {
             schema_version: INCIDENT_BRIEF_SCHEMA_VERSION,
             operation: IncidentOperationSummary {
+                operation_purpose: crate::v2_execution_safety::OperationPurposeV1::Unspecified,
                 operation_id: "op_guided".into(),
                 capability: "launch_application".into(),
                 device_id: "dev_guided".into(),

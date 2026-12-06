@@ -16,6 +16,7 @@ from pathlib import Path
 import platform
 import plistlib
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -70,6 +71,8 @@ SECRET_FILES = (
     "tls-server.key",
     "trusted-proxy.key",
 )
+AUDIT_KEY_NAME = "audit-fingerprint.key"
+
 TRUST_FILES = (
     "hub.pub",
     "grant.pub",
@@ -291,6 +294,115 @@ def copy_provisioning(src: Path, root: Path) -> None:
             dst.chmod(mode)
 
 
+def provision_audit_key(root: Path) -> None:
+    """Create a deployment-private HMAC key, never an authorization identity."""
+    directory = root / "v2" / "secrets"
+    private_dir(directory)
+    path = directory / AUDIT_KEY_NAME
+    # Exclusive creation with restrictive mode from the first byte; never replace a
+    # previous generation, even when the previous file is a dangling symlink.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags, 0o600)
+    except FileExistsError as exc:
+        raise InstallError("refusing to replace audit fingerprint key") from exc
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(secrets.token_hex(32).encode("ascii") + b"\n")
+            output.flush()
+            os.fsync(output.fileno())
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError as exc:
+        # No activation on failed publication. Keep the file for explicit
+        # operator inspection; do not silently replace a potentially used key.
+        raise InstallError("audit fingerprint key publication failed") from exc
+
+
+AUDIT_KEY_ENV = "CUMG_V2_AUDIT_FINGERPRINT_SECRET_FILE"
+
+
+def validate_audit_key(path: Path) -> None:
+    """Check the same bounded UTF-8 key contract as the Hub without printing it."""
+    if not path.is_absolute():
+        raise InstallError("audit fingerprint key path must be absolute")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as source:
+            info = os.fstat(source.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o077 or not 32 <= info.st_size <= 4096):
+                raise InstallError("audit fingerprint key is unsafe")
+            value = source.read(4097).decode("utf-8").strip()
+            if not 32 <= len(value.encode("utf-8")) <= 4096:
+                raise InstallError("audit fingerprint key is invalid")
+    except (OSError, UnicodeError) as exc:
+        raise InstallError("audit fingerprint key unavailable or invalid") from exc
+
+
+def prepare_audit_key_upgrade(root: Path, hub_plist: Path, expected_label: str) -> None:
+    """Only call within the stopped-service phase of the reviewed upgrade."""
+    if not root.is_absolute():
+        raise InstallError("install root must be absolute")
+    regular(hub_plist)
+    info = hub_plist.lstat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise InstallError("Hub plist ownership or permissions unsafe")
+    if info.st_size > 1024 * 1024:
+        raise InstallError("Hub plist exceeds size limit")
+    data = plistlib.loads(hub_plist.read_bytes())
+    env = data.get("EnvironmentVariables")
+    if data.get("Label") != expected_label or not isinstance(env, dict):
+        raise InstallError("Hub plist identity mismatch")
+    if env.get("CUMG_V2_HUB_STATE_DIR") != str(root / "v2/state/hub"):
+        raise InstallError("Hub plist install root mismatch")
+    args = data.get("ProgramArguments", [])
+    if not isinstance(args, list) or any(not isinstance(arg, str) for arg in args):
+        raise InstallError("Hub program arguments invalid")
+    if any(arg == "--audit-fingerprint-secret-file" or arg.startswith("--audit-fingerprint-secret-file=") for arg in args):
+        raise InstallError("explicit Hub audit key argument requires operator migration")
+    if AUDIT_KEY_ENV in env:
+        configured = env[AUDIT_KEY_ENV]
+        if not isinstance(configured, str):
+            raise InstallError("audit fingerprint key configuration invalid")
+        validate_audit_key(Path(configured))
+        return
+    for directory in (root, root / "v2", root / "v2/secrets"):
+        if not directory.is_dir() or directory.is_symlink():
+            raise InstallError("audit fingerprint key directory missing or unsafe")
+        info = directory.lstat()
+        # Older installations may have an owner-owned 0755 install root.
+        # The actual secret directory and its v2 parent remain private.
+        forbidden = 0o022 if directory == root else 0o077
+        if info.st_uid != os.getuid() or info.st_mode & forbidden:
+            raise InstallError("audit fingerprint key directory permissions unsafe")
+    key = root / "v2/secrets" / AUDIT_KEY_NAME
+    # A previous interrupted upgrade may already have generated this key.
+    # Validate and reuse it; never rotate or silently repair it.
+    if not key.exists() and not key.is_symlink():
+        provision_audit_key(root)
+    validate_audit_key(key)
+    env[AUDIT_KEY_ENV] = str(key)
+    fd, name = tempfile.mkstemp(prefix=".cumg-audit-plist-", dir=hub_plist.parent)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            plistlib.dump(data, output)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(name, hub_plist)
+        dir_fd = os.open(hub_plist.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        if os.path.lexists(name):
+            os.unlink(name)
+
+
 def install(args) -> None:
     if sys.platform != "darwin":
         raise InstallError("single-Mac artifact install requires macOS")
@@ -345,6 +457,7 @@ def install(args) -> None:
         for rel in ("bin", "v2", "v2/state", "v2/state/hub", "v2/state/agent", "v2/handoff", "rollback"):
             private_dir(root / rel)
         copy_provisioning(provisioning, root)
+        provision_audit_key(root)
         runtime_name = f"runtime-{str(manifest['source_commit'])[:12]}-{paired[:12]}"
         runtime = root / "v2/handoff" / runtime_name
         if runtime.exists():

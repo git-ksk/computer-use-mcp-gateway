@@ -2,7 +2,7 @@
 //! Optional diagnostics are closed, observational-only inputs and never recovery authority.
 
 use crate::mutation_authority::{MutationAuthorityRole, inspect_mutation_authority};
-use crate::v2_execution_safety::OperationRecoveryTarget;
+use crate::v2_execution_safety::{OperationPurposeV1, OperationRecoveryTarget};
 use crate::v2_maintenance::{
     MaintenanceError, QuarantineInspection, ReconciliationEvidenceSource,
     ReconciliationReadinessAudit, ReconciliationRecommendedAction, ReconciliationSupportedDecision,
@@ -171,6 +171,7 @@ pub struct IncidentDiagnosticObservation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct IncidentOperationSummary {
+    pub operation_purpose: OperationPurposeV1,
     pub operation_id: String,
     pub capability: String,
     pub device_id: String,
@@ -450,6 +451,7 @@ fn compose_incident_brief(
         .clone()
         .map(IncidentRecoveryTargetSummary::from_private_target);
     let operation = IncidentOperationSummary {
+        operation_purpose: inspection.operation_purpose,
         operation_id: inspection.blocking_operation_id.clone(),
         capability: inspection.capability.clone(),
         device_id: inspection.device_id.clone(),
@@ -657,6 +659,10 @@ pub fn render_incident_brief_text(brief: &IncidentBrief) -> String {
         "Blocked operation\n  {} · {}\n\nCUMG verified\n",
         brief.operation.capability, brief.operation.operation_id
     );
+    output.push_str(&format!(
+        "  Caller purpose (untrusted audit only): {}\n",
+        brief.operation.operation_purpose.as_str()
+    ));
     output.push_str(if brief.operation.dispatch_recorded {
         "  Dispatch recorded\n"
     } else {
@@ -844,6 +850,7 @@ mod tests {
             workflow_id: None,
             workflow_step_id: None,
             client_correlation_id: None,
+            operation_purpose: OperationPurposeV1::Unspecified,
             request_fingerprint_present: false,
             evidence_envelope: None,
             recovery_target: None,

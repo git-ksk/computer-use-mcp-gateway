@@ -48,6 +48,7 @@ pub fn default_single_mac_recovery_key_file(install_root: &Path, home: &Path) ->
 
 #[derive(Debug, Clone)]
 pub struct DoctorConfig {
+    pub audit_fingerprint_secret_file: Option<PathBuf>,
     pub hub_state_dir: PathBuf,
     pub agent_state_dir: PathBuf,
     pub runtime_manifest: PathBuf,
@@ -330,6 +331,7 @@ pub fn run_doctor(config: &DoctorConfig) -> DoctorReport {
     );
     let recovery_key_readiness =
         inspect_recovery_key_readiness(config, runtime.manifest_verified, &mut checks);
+    inspect_audit_fingerprint_key(config.audit_fingerprint_secret_file.as_deref(), &mut checks);
     inspect_storage_capacity(&config.agent_state_dir, "agent_state_capacity", &mut checks);
     inspect_storage_capacity(&std::env::temp_dir(), "temp_capacity", &mut checks);
 
@@ -1779,6 +1781,23 @@ fn inspect_cua(command: &Path, expected: Option<&str>, checks: &mut Vec<DoctorCh
     }
 }
 
+/// Local file readiness only. Does not attest the live Hub's in-memory key.
+fn inspect_audit_fingerprint_key(path: Option<&Path>, checks: &mut Vec<DoctorCheck>) {
+    use crate::v2_m1_keys::{KeyMaterialError, load_secret_text};
+    let (status, detail) = match path {
+        None => (CheckStatus::Warning, "not_configured_or_unavailable"),
+        Some(path) if !path.is_absolute() => (CheckStatus::Warning, "invalid_or_unsafe"),
+        Some(path) => match load_secret_text(path, 4096) {
+            Ok(secret) if secret.len() >= 32 => (CheckStatus::Ok, "configured_file_valid"),
+            Err(KeyMaterialError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                (CheckStatus::Warning, "configured_file_missing")
+            }
+            _ => (CheckStatus::Warning, "invalid_or_unsafe"),
+        },
+    };
+    push(checks, "audit_fingerprint_key_file", status, detail);
+}
+
 fn inspect_storage_capacity(path: &Path, name: &str, checks: &mut Vec<DoctorCheck>) {
     let Some(existing) = nearest_existing_ancestor(path) else {
         push(checks, name, CheckStatus::Warning, "capacity_unavailable");
@@ -1894,6 +1913,7 @@ mod tests {
             workflow_id: None,
             workflow_step_id: None,
             client_correlation_id: None,
+            operation_purpose: crate::v2_execution_safety::OperationPurposeV1::Unspecified,
             request_fingerprint_present: false,
             evidence_envelope: None,
             recovery_target: None,
@@ -2533,6 +2553,7 @@ mod tests {
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         let config = DoctorConfig {
+            audit_fingerprint_secret_file: None,
             hub_state_dir: hub,
             agent_state_dir: root.join("agent"),
             runtime_manifest: root.join("runtime-manifest.json"),
@@ -2593,6 +2614,7 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
         let config = DoctorConfig {
+            audit_fingerprint_secret_file: None,
             hub_state_dir: root.join("hub"),
             agent_state_dir: root.join("agent"),
             runtime_manifest: root.join("runtime-manifest.json"),
@@ -2712,6 +2734,7 @@ mod tests {
         )
         .unwrap();
         let config = DoctorConfig {
+            audit_fingerprint_secret_file: None,
             hub_state_dir: root.join("hub"),
             agent_state_dir: root.join("agent"),
             runtime_manifest: manifest,
@@ -2779,6 +2802,7 @@ mod tests {
             )
             .unwrap();
             let config = DoctorConfig {
+                audit_fingerprint_secret_file: None,
                 hub_state_dir: root.join("hub"),
                 agent_state_dir: root.join("agent"),
                 runtime_manifest: manifest_path,
@@ -2862,6 +2886,7 @@ mod tests {
         )
         .unwrap();
         let config = DoctorConfig {
+            audit_fingerprint_secret_file: None,
             hub_state_dir: root.join("hub"),
             agent_state_dir: root.join("agent"),
             runtime_manifest: manifest,
@@ -2957,6 +2982,36 @@ mod tests {
         );
         assert_eq!(checks[0].detail, "operator_reader_identity_unverified");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_key_diagnostic_is_bounded_and_never_prints_key_or_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = temp_dir("audit-key");
+        std::fs::create_dir(&temp).unwrap();
+        let path = temp.join("private-key-marker");
+        let mut checks = Vec::new();
+        inspect_audit_fingerprint_key(None, &mut checks);
+        inspect_audit_fingerprint_key(Some(&path), &mut checks);
+        std::fs::write(&path, "sensitive-key-material-01234567890123456789").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        inspect_audit_fingerprint_key(Some(&path), &mut checks);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        inspect_audit_fingerprint_key(Some(&path), &mut checks);
+        assert_eq!(
+            checks.iter().map(|c| c.detail.as_str()).collect::<Vec<_>>(),
+            [
+                "not_configured_or_unavailable",
+                "configured_file_missing",
+                "configured_file_valid",
+                "invalid_or_unsafe"
+            ]
+        );
+        let json = serde_json::to_string(&checks).unwrap();
+        assert!(!json.contains("private-key-marker"));
+        assert!(!json.contains("sensitive-key-material"));
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]

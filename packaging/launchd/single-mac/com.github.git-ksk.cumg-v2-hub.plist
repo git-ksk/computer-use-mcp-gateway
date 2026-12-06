@@ -12,6 +12,7 @@
   <dict>
     <key>CUMG_V2_HUB_BIND</key><string>127.0.0.1:7443</string>
     <key>CUMG_V2_HUB_SECRET_FILE</key><string>@ROOT@/v2/secrets/hub.key</string>
+    <key>CUMG_V2_AUDIT_FINGERPRINT_SECRET_FILE</key><string>@ROOT@/v2/secrets/audit-fingerprint.key</string>
     <key>CUMG_V2_GRANT_SIGNER_SOCKET</key><string>@RUN_ROOT@/grant-signer.sock</string>
     <key>CUMG_V2_GRANT_PUBLIC_KEY_FILE</key><string>@ROOT@/v2/trust/grant.pub</string>
     <key>CUMG_V2_DEVICE_PUBLIC_KEY_FILE</key><string>@ROOT@/v2/trust/device.pub</string>
