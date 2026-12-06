@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.9.0 — Unreleased
+
+Privacy-safe Auditability & Recovery Resilience development candidate.
+Not a release or an installed-runtime acceptance claim.
+
+- #419: optional allowlisted operation purpose, owner-private keyed comparison, bounded configured-file and live-handler key diagnostics, and private install/upgrade/backup lifecycle.
+- #415: verified bounded Agent terminal-evidence reserve with rate-limited rearming; one checkpoint-only retry on prepublication storage-full failure, and signed exact-proof reconciliation without command replay.
+- #415: authorized typed storage capacity observation and local no-checkpoint emergency diagnosis. Full state-volume exhaustion can still prevent remote durable admission.
+- #426: design disposition proposes no blanket clearance of arbitrary unknown Shell operations. Existing quarantine and no-replay remain in force if authoritative evidence is unavailable.
+- Live control/capability/registry/Hub-Agent pairing changes to 13/9/8/6; durable execution-safety is v16. Upgrade paired components, explicitly configure new grants, and do not downgrade by discarding evidence.
+- Update Rustls to 0.23.46 and rustls-webpki to 0.103.16 (#424 security remediation).
+- Hosted Hub/Handoff support claims remain deferred to v0.11.0; V1 retirement remains v0.10.0. No new default hosted deployment or recovery authority.
+
+Release gate #422 remains open: signed installed Mac upgrade/rollback, final
+cross-platform CI, physical acceptance and reviewed design/safety disposition
+are required. APFS physical pressure test demonstrated direct successful
+checkpoint publication, not an actual reserve retry; HFS+ zero-free-byte
+reserve retry, result loss, restart and reconciliation were demonstrated.
+
 ## v0.8.0 — 2026-09-25
 
 Backend Portability & Recovery Safety release. This release narrows recovery ambiguity when the Hub can prove a command never entered the delivery queue, makes semantic refusal recovery machine-readable without turning hints into authority, documents the constrained process/shell execution environment, and proves the backend-neutral GUI safety contract against a second real provider. Live control/capability/registry/Hub-Agent schemas remain 12/8/8/6; durable execution-safety advances from v14 to v15 and Agent M1 persistence remains v6.

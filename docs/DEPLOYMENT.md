@@ -705,8 +705,14 @@ written; actual allocated blocks are verified. The process releases the reserve
 only to retry a terminal checkpoint containing existing authoritative proof
 after a pre-publication storage-full error. It retries persistence once, not
 the operation. Uncertain publication and other errors are not retried. The
-reserve is one-shot per Agent lifetime, is not persisted, and may be unavailable
-when starting under pressure or on an unsupported filesystem/platform. It
+reserve is one-shot per allocation and is not persisted. While the Agent is
+idle with no pending heartbeat, it can attempt to rearm asynchronously at most
+once per minute, with at most one in-flight allocation across sessions and the
+same 64 MiB admission threshold. Structured events
+`v2_terminal_evidence_reserve` report ready, consumed, rearmed or unavailable
+without paths or payloads. Rearm is best-effort; an operation may arrive before
+it completes. A reserve can be unavailable under pressure or on an unsupported
+filesystem/platform. It
 does not guarantee space for metadata, nor override quarantine or replay
 denial. Physical disk-full, reconnect and typed storage observation acceptance
 remain pending.
@@ -762,3 +768,10 @@ On APFS the filler reaches ENOSPC but a small checkpoint may still fit;
 direct success is distinct from a proven reserve retry. Complete remote
 observation under ENOSPC and arbitrary filesystem metadata exhaustion are
 not guaranteed. Preserve quarantine when proof cannot be persisted.
+
+For an authorized northbound `cumg_status` call, `runtime.audit_key_live`
+reports only loaded / not_configured / invalid based on the actual handler's
+in-memory key. Local offline status reports unknown. The Hub also emits
+`v2_audit_key_load` at initialization. Neither signal reveals the key,
+fingerprint, key generation, or file path, nor asserts that a changed
+on-disk file is the same key as the one held in memory.

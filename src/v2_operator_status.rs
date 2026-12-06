@@ -287,6 +287,35 @@ impl AuditKeyFileStatus {
     }
 }
 
+/// Live northbound configuration, never a fingerprint, key identifier or proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditKeyLiveStatus {
+    Loaded,
+    NotConfigured,
+    Invalid,
+    Unknown,
+}
+
+impl AuditKeyLiveStatus {
+    pub fn from_secret(secret: Option<&[u8]>) -> Self {
+        match secret {
+            Some(secret) if secret.len() >= 32 => Self::Loaded,
+            Some(_) => Self::Invalid,
+            None => Self::NotConfigured,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Loaded => "loaded",
+            Self::NotConfigured => "not_configured",
+            Self::Invalid => "invalid",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LocalStoragePressure {
@@ -316,6 +345,8 @@ pub struct OperatorRuntimeSummary {
     pub checkpoint_reader_compatibility: CheckpointReaderCompatibility,
     /// Local configured file only; does not attest the live Hub key.
     pub audit_key_file: AuditKeyFileStatus,
+    /// Only the running northbound handler can report this value.
+    pub audit_key_live: AuditKeyLiveStatus,
     /// Current operator-local volume observations, not remote execution evidence.
     pub local_agent_state_storage: LocalStoragePressure,
     pub local_temp_storage: LocalStoragePressure,
@@ -576,6 +607,7 @@ pub fn build_operator_status(
             Some("invalid_or_unsafe") => AuditKeyFileStatus::InvalidOrUnsafe,
             _ => AuditKeyFileStatus::NotConfiguredOrUnavailable,
         },
+        audit_key_live: AuditKeyLiveStatus::Unknown,
         local_agent_state_storage: local_storage_pressure(doctor, "agent_state_capacity"),
         local_temp_storage: local_storage_pressure(doctor, "temp_capacity"),
     };
@@ -1010,6 +1042,7 @@ pub fn render_operator_status_text(report: &OperatorStatusReport) -> String {
             "Operator tooling: {}\n",
             "Checkpoint reader: {}\n",
             "Audit key (configured file only): {}\n",
+            "Audit key (live Hub): {}\n",
             "Local Agent state storage: {}\n",
             "Local temporary storage: {}\n",
             "Maintenance: {}\n",
@@ -1035,6 +1068,7 @@ pub fn render_operator_status_text(report: &OperatorStatusReport) -> String {
         report.runtime.operator_tooling.as_str(),
         report.runtime.checkpoint_reader_compatibility.as_str(),
         report.runtime.audit_key_file.as_str(),
+        report.runtime.audit_key_live.as_str(),
         report.runtime.local_agent_state_storage.as_str(),
         report.runtime.local_temp_storage.as_str(),
         report.maintenance.status.as_str(),

@@ -2,13 +2,11 @@
 
 use anyhow::{Context, Result};
 use computer_use_mcp_gateway::{
-    v2_execution_safety::{
-        IndeterminateReason, OperationAdmissionMetadata, OperationAuditMetadata, OperationOwner,
-        OperationPurposeV1, fingerprint_shell_request,
-    },
+    v2_execution_safety::{IndeterminateReason, OperationOwner, OperationPurposeV1},
     v2_m0::{DeviceCommand, DeviceIdentity, DeviceResult, GrantAuthority, ShellRequest},
     v2_m0_execution::{HubOperationState, IndeterminateResolution},
     v2_m0_transport::HubIdentity,
+    v2_m0_trust::ClientAuthorizationPolicy,
     v2_m1::ReconnectPolicy,
     v2_m1_agent::{AgentService, AgentServiceConfig},
     v2_m1_grpc::{
@@ -16,6 +14,7 @@ use computer_use_mcp_gateway::{
     },
     v2_m1_hub::{HubCommandError, HubProvisionedMaterial, HubServiceConfig, SingleDeviceHub},
     v2_m1_keys::AgentProvisionedMaterial,
+    v2_m1_northbound::{TrustedProxyConfig, V2NorthboundMcp, build_trusted_proxy_router},
     v2_maintenance::{
         RequestComparisonReport, compare_quarantined_request_read_only,
         inspect_quarantines_read_only,
@@ -192,34 +191,46 @@ async fn partition_after_dispatch_quarantines_across_agent_restart_and_fences_co
         started_marker.display(),
         effect_marker.display()
     );
-    let request = ShellRequest {
-        command,
-        cwd: cwd.to_string_lossy().into_owned(),
-        env: vec![],
-        timeout_ms: 5_000,
-    };
     let key = b"fixture-audit-key-32-bytes-minimum-only";
     let candidate = serde_json::json!({
-        "command": request.command, "cwd": request.cwd, "timeout_ms": request.timeout_ms,
+        "command": command, "cwd": cwd.to_string_lossy(), "timeout_ms": 5000,
         "env": {}, "operation_purpose": "test_execution"
     });
-    let fingerprint = fingerprint_shell_request(key, &request)?;
-    let pending = handle
-        .start_command_as_with_id_and_metadata(
-            alice.clone(),
-            handle.new_operation_id(),
-            DeviceCommand::Shell { request },
-            OperationAdmissionMetadata {
-                audit: OperationAuditMetadata {
-                    operation_purpose: Some(OperationPurposeV1::TestExecution),
-                    ..OperationAuditMetadata::default()
-                },
-                request_fingerprint: Some(fingerprint),
-                ..OperationAdmissionMetadata::default()
-            },
-        )
-        .await?;
-    let operation_id = pending.operation_id.clone();
+    let operation_id = handle.new_operation_id();
+    let proxy_config =
+        TrustedProxyConfig::new("https://hub.example/mcp", "https://issuer.example", "alice")?;
+    let mut policy = ClientAuthorizationPolicy::default();
+    policy.allow_device_capability(
+        proxy_config.principal(),
+        &device_id,
+        computer_use_mcp_gateway::v2_m0::DeviceCapability::Shell,
+    );
+    let mcp = build_trusted_proxy_router(
+        V2NorthboundMcp::new(handle.clone(), policy)
+            .with_request_fingerprint_secret(key.as_slice()),
+        proxy_config,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/mcp", listener.local_addr()?);
+    let mcp_task = tokio::spawn(async move { axum::serve(listener, mcp).await });
+    let mut arguments = candidate.clone();
+    arguments["operation_id"] = serde_json::json!(operation_id);
+    let pending = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(url)
+            .header("MCP-Protocol-Version", "2026-07-28")
+            .header("Mcp-Method", "tools/call")
+            .header("Mcp-Name", "shell")
+            .header("Accept", "application/json, text/event-stream")
+            .json(&serde_json::json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"shell","arguments":arguments,
+                    "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                             "io.modelcontextprotocol/clientCapabilities":{}}}
+            }))
+            .send()
+            .await
+    });
     tokio::time::timeout(Duration::from_secs(3), async {
         while !started_marker.is_file() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -249,10 +260,17 @@ async fn partition_after_dispatch_quarantines_across_agent_restart_and_fences_co
     })
     .await
     .context("Hub did not quarantine partitioned operation")?;
-    let pending_result = tokio::time::timeout(Duration::from_secs(2), pending.wait())
+    let response = tokio::time::timeout(Duration::from_secs(3), pending)
         .await
-        .context("partitioned pending operation did not close")?;
-    assert_eq!(pending_result, Err(HubCommandError::SessionClosed));
+        .context("partitioned MCP request did not finish")???;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = response.json().await?;
+    assert!(
+        body.get("error").is_some() || body["result"]["isError"] == true,
+        "MCP must report ambiguous result: {body}"
+    );
+    mcp_task.abort();
+    let _ = mcp_task.await;
     let quarantine = handle.desktop_quarantine().await.unwrap();
     assert_eq!(quarantine.operation_id, operation_id);
     assert_eq!(quarantine.owner, alice);

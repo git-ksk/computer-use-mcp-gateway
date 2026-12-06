@@ -306,6 +306,8 @@ pub struct CheckpointStore {
 /// This is best-effort capacity, never a guarantee of successful publication.
 pub struct TerminalEvidenceReserve {
     file: std::sync::Mutex<Option<File>>,
+    last_rearm_attempt: std::sync::Mutex<std::time::Instant>,
+    rearm_in_progress: std::sync::atomic::AtomicBool,
 }
 
 impl TerminalEvidenceReserve {
@@ -326,9 +328,89 @@ impl TerminalEvidenceReserve {
             let _ = store;
             None
         };
+        tracing::info!(
+            event = "v2_terminal_evidence_reserve",
+            outcome = if file.is_some() {
+                "ready"
+            } else {
+                "unavailable"
+            },
+            "terminal evidence reserve startup"
+        );
         Self {
             file: std::sync::Mutex::new(file),
+            last_rearm_attempt: std::sync::Mutex::new(std::time::Instant::now()),
+            rearm_in_progress: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Schedule at most one allocation attempt per minute, and only when
+    /// no reserve exists. Allocation runs outside the terminal save lock.
+    /// Lack of a reserve is never permission to skip a durable checkpoint.
+    pub fn claim_rearm_attempt(&self, now: std::time::Instant) -> bool {
+        if !cfg!(any(target_os = "macos", target_os = "linux")) {
+            return false;
+        }
+        let Ok(file) = self.file.try_lock() else {
+            return false;
+        };
+        if file.is_some() {
+            return false;
+        }
+        let Ok(mut last) = self.last_rearm_attempt.try_lock() else {
+            return false;
+        };
+        if now.saturating_duration_since(*last) < std::time::Duration::from_secs(60) {
+            return false;
+        }
+        if self
+            .rearm_in_progress
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return false;
+        }
+        *last = now;
+        true
+    }
+
+    /// Called by a bounded, idle-session worker only after claiming an attempt.
+    pub fn rearm(&self, store: &CheckpointStore) {
+        struct Reset<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _reset = Reset(&self.rearm_in_progress);
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        match store.allocate_terminal_reserve() {
+            Ok(Some(file)) => {
+                if let Ok(mut slot) = self.file.lock() {
+                    if slot.is_none() {
+                        *slot = Some(file);
+                        tracing::info!(
+                            event = "v2_terminal_evidence_reserve",
+                            outcome = "rearmed",
+                            "terminal evidence reserve restored"
+                        );
+                    }
+                }
+            }
+            Ok(None) => tracing::warn!(
+                event = "v2_terminal_evidence_reserve",
+                outcome = "unavailable",
+                "terminal evidence reserve remains unavailable"
+            ),
+            Err(error) => tracing::warn!(
+                event = "v2_terminal_evidence_reserve",
+                outcome = "unavailable",
+                error_code = error.safe_error_code(),
+                "terminal evidence reserve rearm failed"
+            ),
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let _ = store;
     }
 
     /// Retry exactly the same persistence operation once, only for a proven
@@ -344,6 +426,8 @@ impl TerminalEvidenceReserve {
                 if let Some(file) = released {
                     drop(file);
                     tracing::warn!(
+                        event = "v2_terminal_evidence_reserve",
+                        outcome = "consumed",
                         "terminal evidence reserve released; retrying checkpoint publication once"
                     );
                     save()
@@ -921,6 +1005,38 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(attempts, 1);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn terminal_reserve_rearm_is_rate_limited_and_never_duplicates_capacity() {
+        let directory = temp_directory("terminal-reserve-rearm");
+        let store = CheckpointStore::new(&directory, "agent").unwrap();
+        let reserve = TerminalEvidenceReserve::new(&store);
+        let now = std::time::Instant::now();
+        assert!(reserve.file.lock().unwrap().is_some());
+        assert!(!reserve.claim_rearm_attempt(now + std::time::Duration::from_secs(120)));
+        let mut attempts = 0;
+        reserve
+            .persist(|| {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(PersistenceError::Io(std::io::ErrorKind::StorageFull.into()))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap();
+        assert!(!reserve.claim_rearm_attempt(now));
+        let later = now + std::time::Duration::from_secs(61);
+        assert!(reserve.claim_rearm_attempt(later));
+        assert!(!reserve.claim_rearm_attempt(later));
+        assert!(!reserve.claim_rearm_attempt(later + std::time::Duration::from_secs(120)));
+        reserve.rearm(&store);
+        assert!(reserve.file.lock().unwrap().is_some());
+        assert!(!reserve.claim_rearm_attempt(later + std::time::Duration::from_secs(61)));
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
         fs::remove_dir_all(directory).unwrap();
     }
 

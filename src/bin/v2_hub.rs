@@ -847,6 +847,14 @@ fn build_northbound_runtime(
             Ok::<Arc<[u8]>, anyhow::Error>(Arc::from(secret.into_bytes()))
         })
         .transpose()?;
+    tracing::info!(
+        event = "v2_audit_key_load",
+        outcome = computer_use_mcp_gateway::v2_operator_status::AuditKeyLiveStatus::from_secret(
+            audit_fingerprint_secret.as_deref()
+        )
+        .as_str(),
+        "northbound audit key configuration loaded"
+    );
     let status_provider = build_northbound_status_provider(args)?;
 
     let (router, resource, metadata_url, auth_mode) = if trusted_proxy_configured {

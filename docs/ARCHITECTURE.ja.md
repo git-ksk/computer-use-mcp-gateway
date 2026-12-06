@@ -221,8 +221,11 @@ v0.9.0 開発候補の #419 は durable execution-safety schema v16 を導入し
 macOS/Linux Agent は起動時に state filesystem の空きが 64 MiB 以上なら、
 8 MiB のプロセス専用予備領域の実割当を試みます。authoritative terminal
 proof の保存前に storage-full が発生した場合だけ領域を解放して保存を
-一度再試行します。操作の再実行や隔離解除は行いません。領域は一度限りで、
-起動時の容量不足・非対応 filesystem/platform では利用できません。
+一度再試行します。操作の再実行や隔離解除は行いません。予備領域は確保ごとに
+一度限りです。idle 状態では 64 MiB の空き容量条件を再確認し、最大1分に1回、
+非同期で再確保を試みます。session をまたぐ同時確保を防ぎ、ready / consumed /
+rearmed / unavailable を構造化ログに記録します。再確保は best-effort であり、
+容量不足・非対応 filesystem/platform では利用できません。
 実際の容量枯渇・再接続・型付き観測の受入は未完了です。
 
 型付き MCP tool `storage_capacity` は引数なしで Agent state/temp
@@ -242,3 +245,9 @@ local observation です。temp は診断プロセス自身の環境を参照し
 設定ファイルのみを検証し、live Hub の鍵を証明しません。
 パッケージの監査鍵は backup/restore 対応範囲内の root-local path とし、
 外部鍵の自動移動・rotation は行いません。
+
+認可済み `cumg_status` は live northbound handler のメモリ上の鍵を
+`runtime.audit_key_live` (loaded / not_configured / invalid) で示します。
+offline status は unknown です。起動時は `v2_audit_key_load` を記録し、
+鍵・fingerprint・鍵世代・path は出力しません。ファイル内容と live key の
+同一性を証明する機能ではありません。

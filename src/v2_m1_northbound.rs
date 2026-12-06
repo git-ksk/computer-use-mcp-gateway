@@ -2702,6 +2702,9 @@ impl V2NorthboundMcp {
             quarantine_present: self.hub.desktop_quarantine().await.is_some(),
         };
         apply_gateway_live_status(&mut report, &live);
+        report.runtime.audit_key_live = crate::v2_operator_status::AuditKeyLiveStatus::from_secret(
+            self.request_fingerprint_secret.as_deref(),
+        );
         let payload = serde_json::to_value(report)
             .map_err(|_| McpError::internal_error("CUMG status serialization failed", None))?;
         Ok(CallToolResult::success(vec![ContentBlock::text(payload.to_string())]).into())
@@ -7166,6 +7169,7 @@ mod tests {
                 operator_tooling: OperatorToolingStatus::Compatible,
                 checkpoint_reader_compatibility: CheckpointReaderCompatibility::Compatible,
                 audit_key_file: crate::v2_operator_status::AuditKeyFileStatus::ConfiguredFileValid,
+                audit_key_live: crate::v2_operator_status::AuditKeyLiveStatus::Unknown,
                 local_agent_state_storage: crate::v2_operator_status::LocalStoragePressure::Normal,
                 local_temp_storage: crate::v2_operator_status::LocalStoragePressure::Normal,
             },
@@ -8158,6 +8162,17 @@ mod tests {
         assert!(wire.contains("control_plane_unavailable"));
         assert!(wire.contains("live_quarantine_count"));
         assert!(wire.contains("inspect_doctor"));
+        assert!(wire.contains("not_configured"));
+        let loaded = service.clone().with_request_fingerprint_secret(
+            b"fixture-secret-not-for-status-output-012345".as_slice(),
+        );
+        let loaded_wire = match loaded.cumg_status(&principal).await.unwrap() {
+            CallToolResponse::Complete(result) => serde_json::to_string(&result).unwrap(),
+            other => panic!("unexpected status response: {other:?}"),
+        };
+        assert!(loaded_wire.contains("loaded"));
+        assert!(!loaded_wire.contains("fixture-secret-not-for-status-output"));
+        assert!(loaded.cumg_status(&other).await.is_err());
         for forbidden in [
             "operation_id",
             "argv",

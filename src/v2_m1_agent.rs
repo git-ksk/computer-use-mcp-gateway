@@ -240,7 +240,7 @@ pub struct AgentService {
     terminal_evidence: VecDeque<AgentTerminalEvidence>,
     backend_execution_receipts: VecDeque<BackendExecutionReceipt>,
     checkpoint: CheckpointStore,
-    terminal_evidence_reserve: TerminalEvidenceReserve,
+    terminal_evidence_reserve: Arc<TerminalEvidenceReserve>,
 }
 
 fn reconcile_grant_verifiers(grants: &mut GrantLedger, material: &AgentProvisionedMaterial) {
@@ -407,7 +407,7 @@ impl AgentService {
                 return Err(AgentServiceError::BrowserDownloadStagingStartup(error));
             }
         };
-        let terminal_evidence_reserve = TerminalEvidenceReserve::new(&checkpoint);
+        let terminal_evidence_reserve = Arc::new(TerminalEvidenceReserve::new(&checkpoint));
         let service = Self {
             config,
             material,
@@ -893,6 +893,7 @@ impl AgentService {
         let mut pending_backend_session_ends = VecDeque::<RemoteBackendSessionEnd>::new();
         let mut recovery_poll = tokio::time::interval(Duration::from_millis(250));
         recovery_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut reserve_rearm_worker: Option<tokio::task::JoinHandle<()>> = None;
         let mut pending_recovery_request: Option<RecoveryAuthorization> = None;
         let mut last_recovery_warning: Option<(RecoveryPhase, [u8; 32])> = None;
 
@@ -960,6 +961,19 @@ impl AgentService {
                             "Hub heartbeat acknowledgement deadline expired"
                         );
                         return Ok(SessionExit::Reconnect);
+                    }
+                    if reserve_rearm_worker.as_ref().is_some_and(|worker| worker.is_finished()) {
+                        if let Some(worker) = reserve_rearm_worker.take() {
+                            let _ = worker.await;
+                        }
+                    }
+                    if active.is_none() && pending_heartbeat.is_none()
+                        && reserve_rearm_worker.is_none()
+                        && self.terminal_evidence_reserve.claim_rearm_attempt(std::time::Instant::now())
+                    {
+                        let reserve = self.terminal_evidence_reserve.clone();
+                        let checkpoint = self.checkpoint.clone();
+                        reserve_rearm_worker = Some(tokio::task::spawn_blocking(move || reserve.rearm(&checkpoint)));
                     }
                     if pending_heartbeat.is_none() {
                         heartbeat_sequence = heartbeat_sequence.saturating_add(1);
