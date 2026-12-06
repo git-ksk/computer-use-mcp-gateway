@@ -3887,6 +3887,7 @@ impl HubHandle {
             command,
             metadata,
             CommandSessionFence::None,
+            false,
         )
         .await
     }
@@ -3910,6 +3911,7 @@ impl HubHandle {
                 generation: expected_session.0,
                 capability_revision: expected_session.1,
             },
+            false,
         )
         .await
     }
@@ -3928,6 +3930,41 @@ impl HubHandle {
             command,
             metadata,
             CommandSessionFence::Handoff(handoff),
+            false,
+        )
+        .await
+    }
+
+    /// Insert into the ordinary inbox without waiting for queue capacity
+    /// while the northbound lifecycle guard is held.
+    pub(crate) async fn try_start_contextual_command(
+        &self,
+        owner: OperationOwner,
+        operation_id: String,
+        command: DeviceCommand,
+        metadata: OperationAdmissionMetadata,
+        expected_session: (u64, u64),
+        handoff: Option<RemoteHandoffAuthority>,
+    ) -> Result<HubPendingCommand, HubCommandError> {
+        let fence = match handoff {
+            Some(authority)
+                if (authority.generation, authority.capability_revision) == expected_session =>
+            {
+                CommandSessionFence::Handoff(authority)
+            }
+            Some(_) => return Err(HubCommandError::SessionSuperseded),
+            None => CommandSessionFence::Session {
+                generation: expected_session.0,
+                capability_revision: expected_session.1,
+            },
+        };
+        self.start_command_as_with_id_and_metadata_inner(
+            owner,
+            operation_id,
+            command,
+            metadata,
+            fence,
+            true,
         )
         .await
     }
@@ -3989,6 +4026,7 @@ impl HubHandle {
         command: DeviceCommand,
         metadata: OperationAdmissionMetadata,
         session_fence: CommandSessionFence,
+        try_only: bool,
     ) -> Result<HubPendingCommand, HubCommandError> {
         if self.inner.draining.load(Ordering::Acquire)
             || self.inner.writer_fenced.load(Ordering::Acquire)
@@ -3999,30 +4037,50 @@ impl HubHandle {
             return Err(HubCommandError::Rejected);
         }
         let (reply_tx, reply_rx) = oneshot::channel();
-        let tx = {
-            let live = self.inner.live.lock().await;
-            let session = live.as_ref().ok_or(HubCommandError::AgentOffline)?;
-            if session_fence
-                .expected_session()
-                .is_some_and(|(generation, revision)| {
-                    session.generation != generation || session.capability_revision != revision
-                })
-            {
-                return Err(HubCommandError::SessionSuperseded);
-            }
-            session.command_tx.clone()
-        };
-        let handoff = session_fence.handoff();
-        tx.send(HubRequest::Execute {
+        let expected_session = session_fence.expected_session();
+        let request = HubRequest::Execute {
             operation_id: operation_id.clone(),
             owner,
             command: Box::new(command),
             metadata: Box::new(metadata),
-            handoff,
+            handoff: session_fence.handoff(),
             reply: reply_tx,
-        })
-        .await
-        .map_err(|_| HubCommandError::AgentOffline)?;
+        };
+        let tx = {
+            let live = if try_only {
+                self.inner
+                    .live
+                    .try_lock()
+                    .map_err(|_| HubCommandError::Busy)?
+            } else {
+                self.inner.live.lock().await
+            };
+            let session = live.as_ref().ok_or(HubCommandError::AgentOffline)?;
+            if expected_session.is_some_and(|(generation, revision)| {
+                session.generation != generation || session.capability_revision != revision
+            }) {
+                return Err(HubCommandError::SessionSuperseded);
+            }
+            if try_only {
+                // The session fence and insertion are indivisible with
+                // respect to live-session replacement.
+                session
+                    .command_tx
+                    .try_send(request)
+                    .map_err(|error| match error {
+                        mpsc::error::TrySendError::Full(_) => HubCommandError::Busy,
+                        mpsc::error::TrySendError::Closed(_) => HubCommandError::AgentOffline,
+                    })?;
+                return Ok(HubPendingCommand {
+                    operation_id,
+                    reply: reply_rx,
+                });
+            }
+            session.command_tx.clone()
+        };
+        tx.send(request)
+            .await
+            .map_err(|_| HubCommandError::AgentOffline)?;
         Ok(HubPendingCommand {
             operation_id,
             reply: reply_rx,
@@ -5096,6 +5154,43 @@ mod tests {
             ));
         }
 
+        let submit = |expected_session| {
+            handle.try_start_contextual_command(
+                OperationOwner::local_hub(),
+                random_operation_id(),
+                DeviceCommand::ScreenGeometry,
+                OperationAdmissionMetadata::empty(),
+                expected_session,
+                None,
+            )
+        };
+        assert!(matches!(
+            submit((6, second_backend.revision)).await,
+            Err(HubCommandError::SessionSuperseded)
+        ));
+        assert!(command_rx.try_recv().is_err());
+        // A contended live mutex or full inbox never waits under the outer
+        // interaction guard, and does not enqueue the rejected request.
+        let held = handle.inner.live.lock().await;
+        assert!(matches!(
+            submit((7, second_backend.revision)).await,
+            Err(HubCommandError::Busy)
+        ));
+        drop(held);
+        for _ in 0..4 {
+            assert!(submit((7, second_backend.revision)).await.is_ok());
+        }
+        assert!(matches!(
+            submit((7, second_backend.revision)).await,
+            Err(HubCommandError::Busy)
+        ));
+        for _ in 0..4 {
+            assert!(matches!(
+                command_rx.try_recv(),
+                Ok(HubRequest::Execute { .. })
+            ));
+        }
+        assert!(command_rx.try_recv().is_err());
         drop(handle);
         let _ = std::fs::remove_dir_all(state_dir);
     }

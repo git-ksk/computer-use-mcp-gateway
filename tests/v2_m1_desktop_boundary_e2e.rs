@@ -1056,6 +1056,7 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
             DeviceCapability::KeyboardInput,
             DeviceCapability::SetUiValue,
             DeviceCapability::InspectWindow,
+            DeviceCapability::DesktopScope,
         ] {
             policy.allow_device_capability(proxy.principal(), handle.device_id(), capability);
         }
@@ -1190,8 +1191,8 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
         latest = payload(inspect(latest["snapshot_ref"].clone()).await?)?;
         assert_eq!(latest["type"], "window_snapshot");
     }
-    // Change bounds, then ensure an ordinary legacy response has no delta
-    // fields and does not retire refs belonging to the opted-in batch.
+    // Change bounds, then ensure a legacy response keeps its wire shape.
+    // Every accepted native inspection now retires previous action refs.
     let bounded = payload(
         both(
             "inspect_window",
@@ -1202,23 +1203,10 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
         .await?,
     )?;
     assert_eq!(bounded["type"], "window_snapshot");
-    let legacy_inspect = payload(
-        both(
-            "inspect_window",
-            json!({"context_id":delta_ctx,
-        "process_id":101,"window_id":88,"include_screenshot":false}),
-        )
-        .await?,
-    )?;
-    assert!(legacy_inspect.get("delta_status").is_none());
-    assert!(legacy_inspect.get("context_id").is_none());
     // Legacy and compact snapshots share the exact-target binding, not
     // provider-specific tokens. A wrong window or PID must fail before any
     // effectful backend call, even with otherwise valid authorization.
-    for reference in [
-        &legacy_inspect["elements"][1]["element_ref"],
-        &bounded["elements"][1]["element_ref"],
-    ] {
+    let reject_wrong_target = |reference: Value| async move {
         for (pid, window) in [(101, 77), (102, 88)] {
             for (tool, extra) in [
                 ("click", json!({})),
@@ -1243,7 +1231,51 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
                 );
             }
         }
-    }
+        Ok::<(), anyhow::Error>(())
+    };
+    reject_wrong_target(bounded["elements"][1]["element_ref"].clone()).await?;
+    let legacy_inspect = payload(
+        both(
+            "inspect_window",
+            json!({"context_id":delta_ctx,
+        "process_id":101,"window_id":88,"include_screenshot":false}),
+        )
+        .await?,
+    )?;
+    assert!(legacy_inspect.get("delta_status").is_none());
+    assert!(legacy_inspect.get("context_id").is_none());
+    reject_wrong_target(legacy_inspect["elements"][1]["element_ref"].clone()).await?;
+    let stale_after_legacy = both(
+        "click",
+        json!({"context_id":delta_ctx,"process_id":101,"window_id":88,
+        "element_ref":bounded["elements"][1]["element_ref"]}),
+    )
+    .await?;
+    assert!(
+        stale_after_legacy
+            .to_string()
+            .contains("ui_element_ref_stale")
+    );
+    // A failed inspection may have invalidated provider tokens; old refs
+    // must not remain usable even if no new snapshot is published.
+    let failed = both(
+        "inspect_window",
+        json!({"context_id":delta_ctx,"process_id":101,
+        "window_id":99,"include_screenshot":false}),
+    )
+    .await?;
+    assert_eq!(failed["result"]["isError"], true);
+    let stale_after_failure = both(
+        "click",
+        json!({"context_id":delta_ctx,"process_id":101,"window_id":88,
+        "element_ref":legacy_inspect["elements"][1]["element_ref"]}),
+    )
+    .await?;
+    assert!(
+        stale_after_failure
+            .to_string()
+            .contains("ui_element_ref_stale")
+    );
     assert_eq!(count(), 0);
 
     // Other context's opaque base is never accepted as a patch baseline.
@@ -1258,6 +1290,28 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
         .await?,
     )?;
     assert_eq!(resync["type"], "window_snapshot");
+    let expanded = payload(
+        both(
+            "expand_interaction_scope",
+            json!({
+                "context_id":other["context_id"],"reason":"fixture scope test"
+            }),
+        )
+        .await?,
+    )?;
+    assert_eq!(expanded["type"], "interaction_scope_expanded");
+    let after_expand = both(
+        "inspect_window",
+        json!({"context_id":other["context_id"], "process_id":101,
+        "window_id":88,"include_screenshot":false}),
+    )
+    .await?;
+    assert!(
+        after_expand
+            .to_string()
+            .contains("window_scope_context_required")
+    );
+
     payload(
         both(
             "close_interaction_context",

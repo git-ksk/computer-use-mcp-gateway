@@ -178,14 +178,15 @@ indexは配列復元用であり操作権限ではない。
 
 基準不一致・欠落・期限切れ・別Context、対象/取得bounds/要素数の変更、
 不完全なsnapshot、差分が完全応答より小さくない場合は完全取得に戻る。
-成功時に直前のcompact snapshotの全refを原子的に置換し、未変更要素も
-新refを使う。通常解析のrefはこの最適化で廃棄しない。並行要求・providerの
-状態変化ではrefが失効し得るため、最新応答と既存の操作時検証を使用する。
-応答喪失時は読取専用の完全再同期を行う。
+通常・compactに関わらず、native contextual inspectionをHubのlive session inboxへ
+受付けた時点で、同一Contextの旧native snapshot/element refを廃棄する。
+解析が失敗してもprovider tokenが変化した可能性があるため復活させない。
+最新受付の解析だけが新refのbatchを公開でき、未変更要素も新refを使う。
+応答喪失・superseded時は読取専用の完全再同期を行う。
 
 キャッシュは1 Contextにつき1基準、northbound service全体128基準まで。
-各基準は最大512要素の鍵付きHMAC digestとopaque ref（snapshot refを含む）
-のみを保持し、raw UI文字列・画像・provider tokenを追加保持せず永続化もしない。
+各基準は最大512要素の鍵付きHMAC digestとsnapshot照合ID 1件のみを保持し、
+旧element ref、raw UI文字列、画像、provider tokenを追加保持せず永続化もしない。
 Context close/expiry/generation/revision失効/scope expansionで削除。
 上限時は追加基準を拒否するが通常解析は利用可能。backend側は全取得のまま。
 
@@ -201,9 +202,30 @@ context/device/generation/capability revision/kindに加え、取得元のexact 
 対象なしのgeneric mint/resolve/consumeではnative refを操作できない。
 desktop scopeへの拡張時はcompactだけでなく全native refを廃棄する。
 browser staging等のcarrier refと既存browser document lifecycleは別の既存制約のまま。
-これは対象制約の共通化であり、resolveからenqueue/dispatchまでの並行順序や
-旧観測の公開競合の最終受入ではない。既存の操作受付・Handoff・永続証跡を再利用し、
-次の共通境界で残る競合を検証する。
+早期解決したprovider tokenだけでは受付けず、元のpublic refを保持して
+共通の最終受付で再検証する。
+
+## Contextual inbox受付の順序制御
+
+認可・Handoff admission後、既存interaction state guard内で所有者・scope・期限を
+再検証し、native element commandは元refとexact target・確定commandを照合する。
+Hub live session lock内でgeneration/revisionを確認して既存inboxへnonblocking挿入する。
+inbox満杯・live lock競合時はbusyを返し、guard内で容量待ち・provider I/O・
+永続settlement待ちを行わない。通常のHub admission・grant・実行キュー・
+cancel・quarantineは既存基盤を使う。
+
+native解析の受付時に旧refを失効させ、最新受付の解析IDのみ公開を許可する。
+旧V2 clientの通常解析も同じ制約で、wire shapeは不変だが参照寿命は厳格化される。
+inboxへの挿入自体に失敗した場合は廃棄しない。挿入後にHub側の永続admissionが
+拒否しても旧refを復活させない。scope expansion受付中は新規Context操作を拒否し、
+live bindingで成功結果を確認した場合のみdesktop scopeを公開する。
+失敗・応答喪失時はContextをcloseして新規openし、暗黙の再試行は行わない。
+
+これはinbox受付の順序であり、物理UIのtransactionではない。
+受付済み操作は既存の実行・復旧契約に従い、closeはcancelではない。
+既存backend session cleanupと受付済みqueued commandの順序、browser document/
+staged transfer refの最終再検証、別Context/provider変化、全経路の決定的な競合・
+phase boundary Handoff試験は引き続き受入条件とする。
 
 ## 共通UI検証契約
 

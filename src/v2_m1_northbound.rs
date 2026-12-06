@@ -1150,7 +1150,7 @@ struct WindowDeltaBaseline {
     bounds: (u32, u32),
     complete: bool,
     digests: Vec<WindowElementDigest>,
-    public_refs: Vec<String>, // snapshot first, then each element in order
+    snapshot_ref: String, // comparison identity only; never action authority
 }
 
 #[derive(Debug, Deserialize)]
@@ -1170,6 +1170,9 @@ struct NorthboundInteractionState {
     browser_refs: BrowserRefRegistry,
     delta_baselines: std::collections::HashMap<InteractionContextId, WindowDeltaBaseline>,
     delta_key: ring::hmac::Key,
+    // Metadata follows the existing context lifecycle.
+    native_observations: std::collections::HashMap<InteractionContextId, String>,
+    expanding_scope: HashSet<InteractionContextId>,
 }
 
 impl NorthboundInteractionState {
@@ -1183,6 +1186,8 @@ impl NorthboundInteractionState {
                 .expect("static browser-ref limit is valid"),
             delta_baselines: std::collections::HashMap::new(),
             delta_key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &rand::random::<[u8; 32]>()),
+            native_observations: std::collections::HashMap::new(),
+            expanding_scope: HashSet::new(),
         }
     }
 
@@ -1209,10 +1214,86 @@ impl NorthboundInteractionState {
         if live.device_generation != expected.device_generation
             || live.capability_revision != expected.capability_revision
             || live.scope != expected.scope
+            || self.expanding_scope.contains(&expected.id)
         {
             return Err(stale_context_error());
         }
         Ok(live)
+    }
+
+    fn validate_inbox_binding(
+        &self,
+        principal: &AuthenticatedClientPrincipal,
+        expected: &InteractionContextBinding,
+        now_ms: u64,
+    ) -> Result<(), McpError> {
+        let live = self
+            .contexts
+            .validate(
+                &expected.id,
+                principal,
+                &expected.device_id,
+                expected.device_generation,
+                expected.capability_revision,
+                now_ms,
+            )
+            .map_err(|_| stale_context_error())?;
+        if live.scope != expected.scope || self.expanding_scope.contains(&expected.id) {
+            return Err(stale_context_error());
+        }
+        Ok(())
+    }
+
+    fn check_native_ref(
+        &self,
+        binding: &InteractionContextBinding,
+        proof: &NativeRefProof,
+        resolved: &str,
+    ) -> Result<(), McpError> {
+        if self
+            .refs
+            .resolve_window(
+                &proof.public_ref,
+                binding,
+                ScopedRefKind::Element,
+                proof.target,
+            )
+            .ok()
+            != Some(resolved)
+        {
+            return Err(stale_native_ref_error());
+        }
+        Ok(())
+    }
+
+    fn record_native_inspection(&mut self, id: &InteractionContextId, operation_id: &str) {
+        // Backend sessions may supersede earlier tokens even when an
+        // inspection fails. Keep compact digests, not prior action authority.
+        self.refs.invalidate_window_refs(id);
+        self.native_observations
+            .insert(id.clone(), operation_id.to_owned());
+    }
+
+    fn require_latest_native_inspection(
+        &self,
+        id: &InteractionContextId,
+        operation_id: &str,
+    ) -> Result<(), McpError> {
+        if self.expanding_scope.contains(id)
+            || self.native_observations.get(id).map(String::as_str) != Some(operation_id)
+        {
+            return Err(semantic_refusal_error(
+                "Inspection was superseded; inspect again",
+                "window_snapshot_superseded",
+            ));
+        }
+        Ok(())
+    }
+
+    fn forget_context_metadata(&mut self, id: &InteractionContextId) {
+        self.delta_baselines.remove(id);
+        self.native_observations.remove(id);
+        self.expanding_scope.remove(id);
     }
 
     fn prune_expired(&mut self, now_ms: u64) -> Vec<InteractionContextId> {
@@ -1220,7 +1301,7 @@ impl NorthboundInteractionState {
         for context_id in &expired {
             self.refs.invalidate_context(context_id);
             self.browser_refs.invalidate_context(context_id.as_str());
-            self.delta_baselines.remove(context_id);
+            self.forget_context_metadata(context_id);
         }
         expired
     }
@@ -1247,7 +1328,7 @@ impl NorthboundInteractionState {
         self.browser_refs
             .invalidate_capability_revision(device_id, revision);
         for context_id in &invalidated {
-            self.delta_baselines.remove(context_id);
+            self.forget_context_metadata(context_id);
         }
         invalidated
     }
@@ -1266,11 +1347,24 @@ struct NorthboundOperationCall {
     audit: OperationAuditMetadata,
 }
 
-/// Private binding between the exact finalized CUMG command and the semantic
-/// constraint decision that admitted it. Ordinary northbound dispatch consumes
-/// only this wrapper so constrained fields cannot be rebuilt after authorization.
+/// The original public identity must survive early backend-token resolution
+/// until the final inbox check. This proof never crosses the Agent wire.
+struct NativeRefProof {
+    public_ref: String,
+    target: (u32, u64),
+}
+
+struct PreparedContextualCommand {
+    command: DeviceCommand,
+    binding: Option<InteractionContextBinding>,
+    native_ref: Option<NativeRefProof>,
+}
+
+/// Private binding between the exact finalized CUMG command and its semantic
+/// authorization decision. Dispatch never rebuilds constrained fields.
 struct AuthorizedSemanticCommand {
     command: DeviceCommand,
+    native_ref: Option<NativeRefProof>,
     recovery_target: Option<OperationRecoveryTarget>,
     semantic_constraint: Option<SemanticConstraintAdmissionEvidence>,
 }
@@ -1449,6 +1543,7 @@ impl V2NorthboundMcp {
         }
         Ok(AuthorizedSemanticCommand {
             command,
+            native_ref: None,
             recovery_target,
             semantic_constraint,
         })
@@ -1589,13 +1684,19 @@ impl V2NorthboundMcp {
         args.context_id = Some(context_id.clone());
         let mut execution_failed = false;
         let result = async {
-            let (command, binding) = self
+            let PreparedContextualCommand {
+                command,
+                binding,
+                native_ref,
+            } = self
                 .prepare_contextual_command(principal, args.into_command())
                 .await?;
             let binding = binding.ok_or_else(|| {
                 McpError::internal_error("New inspection lost its interaction binding", None)
             })?;
-            let authorized = self.authorize_final_command(principal, command, None)?;
+            let mut authorized = self.authorize_final_command(principal, command, None)?;
+            authorized.native_ref = native_ref;
+            let inspection_id = operation.operation_id.clone();
             let snapshot = self
                 .execute_command(principal, authorized, Some(&binding), operation, context)
                 .await
@@ -1603,7 +1704,14 @@ impl V2NorthboundMcp {
                     execution_failed = true;
                 })?;
             let (snapshot, live, compact) = self
-                .publicize_window_snapshot(principal, &binding, target, snapshot, delta)
+                .publicize_window_snapshot(
+                    principal,
+                    &binding,
+                    target,
+                    snapshot,
+                    delta,
+                    &inspection_id,
+                )
                 .await?;
             if let Some(compact) = compact {
                 return Ok(
@@ -1647,7 +1755,7 @@ impl V2NorthboundMcp {
                 })?;
             state.refs.invalidate_context(&id);
             state.browser_refs.invalidate_context(id.as_str());
-            state.delta_baselines.remove(&id);
+            state.forget_context_metadata(&id);
         }
         if let Some(coordinator) = self.handoff_coordinator.as_ref() {
             coordinator.invalidate_context(id.as_str());
@@ -1716,7 +1824,7 @@ impl V2NorthboundMcp {
         &self,
         principal: &AuthenticatedClientPrincipal,
         mut command: DeviceCommand,
-    ) -> Result<(DeviceCommand, Option<InteractionContextBinding>), McpError> {
+    ) -> Result<PreparedContextualCommand, McpError> {
         if matches!(
             command,
             DeviceCommand::Screenshot
@@ -1731,7 +1839,11 @@ impl V2NorthboundMcp {
         }
         let context_id = command_interaction_context_id(&command).map(ToOwned::to_owned);
         let Some(context_id) = context_id else {
-            return Ok((command, None));
+            return Ok(PreparedContextualCommand {
+                command,
+                binding: None,
+                native_ref: None,
+            });
         };
         let binding = self
             .validate_interaction_context(principal, &context_id)
@@ -1752,7 +1864,12 @@ impl V2NorthboundMcp {
                 "window_scope_context_required",
             ));
         }
+        let mut native_ref = None;
         if let Some((target, element_ref)) = command_scoped_ui_element_ref_mut(&mut command) {
+            let proof = NativeRefProof {
+                public_ref: element_ref.clone(),
+                target,
+            };
             let backend_ref = {
                 let state = self.interactions.lock().await;
                 state
@@ -1767,8 +1884,13 @@ impl V2NorthboundMcp {
                     })?
             };
             *element_ref = backend_ref;
+            native_ref = Some(proof);
         }
-        Ok((command, Some(binding)))
+        Ok(PreparedContextualCommand {
+            command,
+            binding: Some(binding),
+            native_ref,
+        })
     }
 
     async fn publicize_window_snapshot(
@@ -1778,6 +1900,7 @@ impl V2NorthboundMcp {
         target: (u32, u64),
         result: DeviceResult,
         delta: Option<WindowDeltaRequest>,
+        inspection_id: &str,
     ) -> Result<(DeviceResult, InteractionContextBinding, Option<Value>), McpError> {
         let DeviceResult::WindowSnapshot {
             snapshot_ref,
@@ -1808,8 +1931,9 @@ impl V2NorthboundMcp {
                 capabilities.revision,
                 now_ms,
             )?;
-            // Check uniqueness before allocating any public refs. Commit the
-            // entire batch or none; preserve previously valid refs on failure.
+            state.require_latest_native_inspection(&binding.id, inspection_id)?;
+            // Check uniqueness before allocating public refs. Commit the
+            // entire new batch or none; never restore retired authority.
             let mut remap = BTreeMap::new();
             for element in &elements {
                 if remap
@@ -1834,12 +1958,9 @@ impl V2NorthboundMcp {
             if delta.is_some() && previous.is_none() && state.delta_baselines.len() >= MAX_DELTA_BASELINES {
                 return Err(semantic_refusal_error("Compact snapshot cache is full; use ordinary inspection", "ui_ref_unavailable"));
             }
-            let retired = if delta.is_some() {
-                previous.map(|base| base.public_refs.as_slice()).unwrap_or(&[])
-            } else { &[] };
             let changed = delta.as_ref().and_then(|request| {
                 let base = previous?;
-                if request.base_snapshot_ref.as_deref() != base.public_refs.first().map(String::as_str)
+                if request.base_snapshot_ref.as_deref() != Some(base.snapshot_ref.as_str())
                     || request.base_snapshot_ref.is_none()
                     || base.target != target || base.bounds != request.bounds
                     || !base.complete || !elements_complete || base.digests.len() != digests.len()
@@ -1860,7 +1981,7 @@ impl V2NorthboundMcp {
                     .collect();
             let mut public_refs = state
                 .refs
-                .mint_window_batch(&binding, target, &raw_refs, retired)
+                .mint_window_batch(&binding, target, &raw_refs, &[])
                 .map_err(|_| {
                     semantic_refusal_error(
                         "Scoped snapshot references could not be allocated",
@@ -1914,10 +2035,9 @@ impl V2NorthboundMcp {
                         full = patch;
                     }
                 }
-                let public_refs = std::iter::once(public_snapshot.clone())
-                    .chain(elements.iter().map(|element| element.element_ref.clone())).collect();
                 state.delta_baselines.insert(binding.id.clone(), WindowDeltaBaseline {
-                    target, bounds: request.bounds, complete: elements_complete, digests, public_refs,
+                    target, bounds: request.bounds, complete: elements_complete, digests,
+                    snapshot_ref: public_snapshot.clone(),
                 });
                 full
             });
@@ -3263,7 +3383,8 @@ impl V2NorthboundMcp {
             crate::v2_observability::LatencyStage::NorthboundExecution,
         );
         let AuthorizedSemanticCommand {
-            command,
+            mut command,
+            native_ref,
             recovery_target,
             semantic_constraint,
         } = authorized;
@@ -3297,7 +3418,56 @@ impl V2NorthboundMcp {
         if context.ct.is_cancelled() {
             return Err(operation_cancelled_error());
         }
-        let pending = if let Some(admission) = handoff.as_ref() {
+        let pending = if let Some(binding) = interaction_binding {
+            let mut state = self.interactions.lock().await;
+            let now_ms = unix_time_ms()
+                .map_err(|_| McpError::internal_error("System clock unavailable", None))?;
+            state.validate_inbox_binding(principal, binding, now_ms)?;
+            match (
+                native_ref.as_ref(),
+                command_scoped_ui_element_ref_mut(&mut command),
+            ) {
+                (Some(proof), Some((target, resolved))) if target == proof.target => {
+                    state.check_native_ref(binding, proof, resolved)?;
+                }
+                (None, None) => {}
+                _ => return Err(stale_native_ref_error()),
+            }
+            if context.ct.is_cancelled() {
+                return Err(operation_cancelled_error());
+            }
+            let inspection = matches!(command, DeviceCommand::InspectWindowContextual { .. });
+            let expansion = matches!(command, DeviceCommand::ExpandInteractionScope { .. });
+            let remote_handoff = handoff
+                .as_ref()
+                .filter(|admission| admission.verification_local_to_agent)
+                .map(|admission| admission.binding.remote_authority());
+            let pending = self
+                .hub
+                .try_start_contextual_command(
+                    owner.clone(),
+                    operation_id.clone(),
+                    command,
+                    metadata,
+                    (binding.device_generation, binding.capability_revision),
+                    remote_handoff,
+                )
+                .await;
+            if pending.is_ok() {
+                if inspection {
+                    state.record_native_inspection(&binding.id, &operation_id);
+                }
+                if expansion {
+                    // Lost response cannot reopen the old scope. Explicit
+                    // close/reopen is required if expansion cannot settle.
+                    state.expanding_scope.insert(binding.id.clone());
+                    state.refs.invalidate_window_refs(&binding.id);
+                    state.native_observations.remove(&binding.id);
+                    state.delta_baselines.remove(&binding.id);
+                }
+            }
+            pending
+        } else if let Some(admission) = handoff.as_ref() {
             if admission.verification_local_to_agent {
                 self.hub
                     .start_command_as_with_id_and_metadata_for_handoff(
@@ -3322,16 +3492,6 @@ impl V2NorthboundMcp {
                     )
                     .await
             }
-        } else if let Some(binding) = interaction_binding {
-            self.hub
-                .start_command_as_with_id_and_metadata_for_session(
-                    owner.clone(),
-                    operation_id.clone(),
-                    command,
-                    metadata,
-                    (binding.device_generation, binding.capability_revision),
-                )
-                .await
         } else {
             self.hub
                 .start_command_as_with_id_and_metadata(
@@ -4477,7 +4637,11 @@ impl ServerHandler for V2NorthboundMcp {
             _ => Err(McpError::invalid_params("Unknown V2 Hub tool", None)),
         })();
         let command = command_result?;
-        let (command, interaction_binding) = self
+        let PreparedContextualCommand {
+            command,
+            binding: interaction_binding,
+            native_ref,
+        } = self
             .prepare_contextual_command(&auth.principal, command)
             .await?;
         let snapshot_target = match &command {
@@ -4493,8 +4657,9 @@ impl ServerHandler for V2NorthboundMcp {
             _ => None,
         };
 
-        let authorized =
+        let mut authorized =
             self.authorize_final_command(&auth.principal, command, recovery_target_override)?;
+        authorized.native_ref = native_ref;
         if let Some(post_verify) = post_verify {
             return self
                 .action_with_post_verification(
@@ -4510,6 +4675,7 @@ impl ServerHandler for V2NorthboundMcp {
                 )
                 .await;
         }
+        let inspection_id = snapshot_target.map(|_| operation_id.clone());
         let public_operation_id = recoverable_effectful_call.then(|| operation_id.clone());
         let mut result = match self
             .execute_command(
@@ -4539,7 +4705,14 @@ impl ServerHandler for V2NorthboundMcp {
                 McpError::internal_error("Contextual snapshot lost its interaction binding", None)
             })?;
             let (snapshot, _, compact) = self
-                .publicize_window_snapshot(&auth.principal, binding, target, result, delta_request)
+                .publicize_window_snapshot(
+                    &auth.principal,
+                    binding,
+                    target,
+                    result,
+                    delta_request,
+                    inspection_id.as_deref().expect("contextual inspection id"),
+                )
                 .await?;
             if let Some(compact) = compact {
                 return Ok(
@@ -4548,34 +4721,58 @@ impl ServerHandler for V2NorthboundMcp {
             }
             result = snapshot;
         }
-        if let Some(context_id) = expand_context_id {
+        if let Some(context_id) = expand_context_id
+            && matches!(result, DeviceResult::InteractionScopeExpanded)
+        {
             let binding = interaction_binding.as_ref().ok_or_else(|| {
                 McpError::internal_error("Scope expansion lost its interaction binding", None)
             })?;
             let id = InteractionContextId::parse(&context_id).map_err(|_| {
                 McpError::invalid_request("Interaction context became invalid", None)
             })?;
-            let now_ms = unix_time_ms()
-                .map_err(|_| McpError::internal_error("System clock unavailable", None))?;
-            let mut state = self.interactions.lock().await;
-            state
-                .contexts
-                .expand_to_desktop_after_authorization(
-                    &id,
-                    &auth.principal,
-                    self.hub.device_id(),
-                    binding.device_generation,
-                    binding.capability_revision,
-                    now_ms,
-                )
-                .map_err(|_| {
-                    McpError::invalid_request(
-                        "Interaction context expired or changed during scope expansion",
-                        None,
+            self.with_live_interactions(|state, generation, capabilities, now_ms| {
+                if generation != binding.device_generation
+                    || capabilities.revision != binding.capability_revision
+                    || !state.expanding_scope.contains(&id)
+                    || state
+                        .contexts
+                        .validate(
+                            &id,
+                            &auth.principal,
+                            self.hub.device_id(),
+                            generation,
+                            capabilities.revision,
+                            now_ms,
+                        )
+                        .map_err(|_| stale_context_error())?
+                        .scope
+                        != binding.scope
+                {
+                    return Err(stale_context_error());
+                }
+                state
+                    .contexts
+                    .expand_to_desktop_after_authorization(
+                        &id,
+                        &auth.principal,
+                        self.hub.device_id(),
+                        generation,
+                        capabilities.revision,
+                        now_ms,
                     )
-                })?;
-            state.delta_baselines.remove(&id);
-            state.refs.invalidate_window_refs(&id);
+                    .map_err(|_| stale_context_error())?;
+                state.forget_context_metadata(&id);
+                state.refs.invalidate_window_refs(&id);
+                Ok(())
+            })
+            .await
+            .map_err(|error| {
+                if let Some(operation_id) = public_operation_id.as_deref() {
+                    mcp_error_with_operation_id(error, operation_id)
+                } else {
+                    error
+                }
+            })?;
         }
         match result {
             DeviceResult::Screenshot {
@@ -5149,6 +5346,13 @@ fn refusal_data(code: &'static str) -> Value {
     let mut data = json!({"code": code});
     add_refusal_remediation(&mut data, code);
     data
+}
+
+fn stale_native_ref_error() -> McpError {
+    semantic_refusal_error(
+        "UI element ref is stale or belongs to another context/window",
+        "ui_element_ref_stale",
+    )
 }
 
 fn stale_context_error() -> McpError {
@@ -10353,6 +10557,72 @@ mod tests {
         assert_eq!(
             command,
             DeviceCommand::TerminateApplication { process_id: 42 }
+        );
+    }
+
+    #[test]
+    fn native_inbox_order_fences_prepared_refs_and_late_observations() {
+        let principal = AuthenticatedClientPrincipal::new("https://auth.example", "alice").unwrap();
+        let mut state = NorthboundInteractionState::new();
+        let ctx = state.contexts.open(&principal, "device", 1, 2, 1).unwrap();
+        let other = state.contexts.open(&principal, "device", 1, 2, 1).unwrap();
+        state.record_native_inspection(&ctx.id, "inspection-a");
+        let old = state
+            .refs
+            .mint_window_batch(&ctx, (1, 2), &[(ScopedRefKind::Element, "token")], &[])
+            .unwrap()
+            .remove(0);
+        let carrier = state
+            .refs
+            .mint(&ctx, ScopedRefKind::UploadFile, "upload")
+            .unwrap();
+        let proof = NativeRefProof {
+            public_ref: old,
+            target: (1, 2),
+        };
+        assert!(state.validate_inbox_binding(&principal, &ctx, 2).is_ok());
+        assert!(state.check_native_ref(&ctx, &proof, "token").is_ok());
+        assert!(state.check_native_ref(&ctx, &proof, "different").is_err());
+        state.record_native_inspection(&ctx.id, "inspection-b");
+        assert!(state.check_native_ref(&ctx, &proof, "token").is_err());
+        assert!(
+            state
+                .require_latest_native_inspection(&ctx.id, "inspection-a")
+                .is_err()
+        );
+        assert!(
+            state
+                .require_latest_native_inspection(&ctx.id, "inspection-b")
+                .is_ok()
+        );
+        assert_eq!(
+            state
+                .refs
+                .resolve(&carrier, &ctx, ScopedRefKind::UploadFile),
+            Ok("upload")
+        );
+        assert!(state.validate_inbox_binding(&principal, &other, 2).is_ok());
+        state.expanding_scope.insert(ctx.id.clone());
+        assert!(state.validate_inbox_binding(&principal, &ctx, 2).is_err());
+        assert!(
+            state
+                .require_latest_native_inspection(&ctx.id, "inspection-b")
+                .is_err()
+        );
+        let expired_at = DEFAULT_CONTEXT_IDLE_TIMEOUT_MS + 2;
+        assert!(
+            state
+                .validate_inbox_binding(&principal, &other, expired_at)
+                .is_err()
+        );
+        // Final check is non-mutating; the lifecycle owner prunes all
+        // associated metadata and refs, not just the binding.
+        assert_eq!(state.contexts.len(), 2);
+        assert_eq!(state.prune_expired(expired_at).len(), 2);
+        assert!(
+            state.native_observations.is_empty()
+                && state.expanding_scope.is_empty()
+                && state.refs.is_empty()
         );
     }
 

@@ -239,22 +239,24 @@ Indices are positions for reconstruction, never action authority.
 No patch is emitted for mismatched, missing, stale or foreign bases, changed
 window/bounds/count, incomplete snapshots, or when the encoded patch is not
 smaller than the full response. Use the full response as the new baseline.
-Each successful compact inspection atomically replaces the previous compact
-snapshot/element refs in that context, including unchanged rows. All prior
-compact refs are invalidated; ordinary inspection refs are not retired by
-this optimization. A failed allocation does not partially replace a batch.
-Do not assume any refs remain valid after another inspection, provider state
-change, or concurrent request; use the newest response and normal action
-validation. A lost response can be recovered by full read-only resync.
+Every native contextual inspection, ordinary or compact, retires the
+previous native snapshot/element refs in that context when it is accepted
+into the live Hub session inbox. This is conservative even if the inspection
+later fails; provider tokens may already have changed. Only the latest
+accepted inspection may publish a new batch. All rows receive fresh refs
+and the allocation is all-or-nothing. A lost response or a superseded
+inspection can be recovered by full read-only resync. Use the newest
+response; do not assume refs remain valid across provider state changes.
 
 The cache holds at most one baseline per context and 128 baselines per
-northbound service, with at most 512 keyed HMAC digests and corresponding
-opaque public refs per baseline (plus the snapshot ref). No raw UI text,
-images or provider tokens are added to this cache, and it is never persisted.
-It is removed on context close, expiry, generation/revision invalidation or
-scope expansion. At the cache limit, an additional baseline is refused;
-ordinary inspection is still available. The backend still performs a full
-inspection; compacting only reduces the northbound JSON payload.
+northbound service, with at most 512 keyed HMAC digests and one opaque
+snapshot comparison ID per baseline. Prior element refs are not retained
+in the cache. No raw UI text, images or provider tokens are added to it,
+and it is never persisted. It is removed on context close, expiry,
+generation/revision invalidation or scope expansion. At the cache limit,
+an additional baseline is refused; ordinary inspection is still available.
+The backend still performs a full inspection; compacting only reduces
+the northbound JSON payload.
 
 Isolated 12-element mock fixture evidence (UTF-8 JSON text, not HTTP/TLS
 wire bytes): full 2,972 bytes, unchanged 883 bytes (-70.3%), one changed row
@@ -271,10 +273,43 @@ element refs against that target before provider dispatch. Generic unbound
 mint/resolve/consume cannot grant native UI authority. Desktop scope
 expansion retires all native refs, not only the last compact baseline.
 Browser carrier refs and browser document lifecycle retain their existing
-constraints. This is the shared target-binding invariant, not completion
-of the concurrent prepare/enqueue/dispatch and observation-publication
-ordering gate; the existing admission/Handoff/durable execution model
-must still govern that gate.
+constraints. The original public identity is retained until the final inbox check;
+a token resolved earlier is not sufficient authority if the ref has
+subsequently been retired.
+
+### Contextual inbox ordering
+
+After exact authorization and Handoff admission, contextual requests
+revalidate the original binding (owner, scope, lifetime) under the
+existing interaction-state guard. Native element commands additionally
+revalidate their original exact-window ref against the finalized command.
+Session generation/revision and the nonblocking inbox insertion are
+checked together under the Hub live-session lock. A full inbox or
+contended live-session lock returns busy, not an unbounded wait while
+holding interaction state. Neither provider I/O nor durable operation
+settlement is performed under that guard. Ordinary Hub admission, grants,
+execution queues, cancellation and quarantine remain authoritative.
+
+Native inspection enqueue retires previous native refs and records the
+latest inspection identity before releasing the guard; only that identity
+may publish a batch. This includes older V2 ordinary inspection calls;
+their wire shape is unchanged but stale ref acceptance is stricter.
+Concurrent inspection callers may receive a superseded error and must
+resync rather than use an older batch. If inbox insertion fails, the
+previous refs are not retired. A subsequent durable admission rejection
+does not resurrect them. Scope expansion fences new contextual requests
+at inbox acceptance and only publishes desktop scope on a confirmed
+matching result in the live context. If it fails or the response is lost,
+close the context and open a fresh one; do not blindly replay expansion.
+
+This is an inbox linearization boundary, not a transaction over physical
+UI state. Already accepted commands still follow the existing Hub
+execution and recovery semantics; close is not cancellation. Remaining
+acceptance work includes ordering of backend-session cleanup versus
+already queued commands, browser-document and staged-transfer ref
+revalidation, cross-context/provider changes, deterministic full-path
+concurrency and phase-boundary Handoff tests. Do not infer these are
+resolved by native ref checks alone.
 
 ### Shared UI verification contract
 

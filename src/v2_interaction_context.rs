@@ -178,21 +178,21 @@ impl InteractionContextManager {
         Err(InteractionContextError::IdentifierCollision)
     }
 
-    pub fn validate_and_touch(
-        &mut self,
+    /// Check without deleting or touching state at the inbox boundary.
+    pub fn validate(
+        &self,
         id: &InteractionContextId,
         principal: &AuthenticatedClientPrincipal,
         device_id: &str,
         device_generation: u64,
         capability_revision: u64,
         now_ms: u64,
-    ) -> Result<InteractionContextBinding, InteractionContextError> {
-        let key = id.as_str().to_owned();
-        let Some(context) = self.contexts.get(&key) else {
-            return Err(InteractionContextError::UnknownContext);
-        };
+    ) -> Result<&InteractionContextBinding, InteractionContextError> {
+        let context = self
+            .contexts
+            .get(id.as_str())
+            .ok_or(InteractionContextError::UnknownContext)?;
         if is_expired(context, self.limits, now_ms) {
-            self.contexts.remove(&key);
             return Err(InteractionContextError::Expired);
         }
         if context.issuer != principal.issuer || context.subject != principal.subject {
@@ -202,17 +202,45 @@ impl InteractionContextManager {
             return Err(InteractionContextError::DeviceMismatch);
         }
         if context.device_generation != device_generation {
-            self.contexts.remove(&key);
             return Err(InteractionContextError::GenerationMismatch);
         }
         if context.capability_revision != capability_revision {
-            self.contexts.remove(&key);
             return Err(InteractionContextError::CapabilityRevisionMismatch);
+        }
+        Ok(context)
+    }
+
+    pub fn validate_and_touch(
+        &mut self,
+        id: &InteractionContextId,
+        principal: &AuthenticatedClientPrincipal,
+        device_id: &str,
+        device_generation: u64,
+        capability_revision: u64,
+        now_ms: u64,
+    ) -> Result<InteractionContextBinding, InteractionContextError> {
+        if let Err(error) = self.validate(
+            id,
+            principal,
+            device_id,
+            device_generation,
+            capability_revision,
+            now_ms,
+        ) {
+            if matches!(
+                error,
+                InteractionContextError::Expired
+                    | InteractionContextError::GenerationMismatch
+                    | InteractionContextError::CapabilityRevisionMismatch
+            ) {
+                self.contexts.remove(id.as_str());
+            }
+            return Err(error);
         }
         let context = self
             .contexts
-            .get_mut(&key)
-            .expect("context was checked immediately above");
+            .get_mut(id.as_str())
+            .expect("validated context remains present");
         context.last_used_at_ms = now_ms;
         Ok(context.clone())
     }
