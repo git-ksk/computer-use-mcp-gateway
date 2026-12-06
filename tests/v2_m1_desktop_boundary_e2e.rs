@@ -506,6 +506,114 @@ async fn shell_and_cua_share_one_owner_fence_quarantine_and_resolution_boundary(
     let drag_calls = std::fs::read_to_string(&drag_marker)?;
     assert_eq!(drag_calls.lines().count(), 1);
 
+    // Repeat with a fresh operation and lose the authenticated Agent stream
+    // while a mutation is in flight, racing its owner-authorized cancellation.
+    // Either arrival order must leave the operation fenced and unreplayed.
+    let disconnected = handle
+        .start_command_as(
+            alice.clone(),
+            DeviceCommand::PointerDrag {
+                from_x: 10,
+                from_y: 10,
+                to_x: 20,
+                to_y: 20,
+                duration_ms: 10_000,
+            },
+        )
+        .await?;
+    let disconnected_id = disconnected.operation_id.clone();
+    tokio::time::timeout(E2E_EVENTUALLY, async {
+        loop {
+            if std::fs::read_to_string(&drag_marker).is_ok_and(|calls| calls.lines().count() == 2) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("second fixture drag never reached backend")?;
+    let (closed, cancellation) = tokio::join!(
+        handle.close_live_session_for_shutdown(),
+        handle.cancel_as(alice.clone(), disconnected_id.clone())
+    );
+    assert!(closed);
+    // A cancellation ack can reach the Hub first, or the transport can
+    // disappear before the ack. Neither is proof that a mutation did not run.
+    match cancellation {
+        Ok(
+            CancellationDisposition::IndeterminateAfterPropagation
+            | CancellationDisposition::AlreadyTerminal,
+        ) => {}
+        Err(
+            HubCommandError::AgentOffline
+            | HubCommandError::SessionClosed
+            | HubCommandError::SessionSuperseded,
+        ) => {}
+        other => panic!("unexpected cancellation race result: {other:?}"),
+    }
+    let settled = tokio::time::timeout(E2E_EVENTUALLY, disconnected.wait()).await?;
+    assert!(
+        settled.is_err(),
+        "lost in-flight mutation cannot report success"
+    );
+    let next_generation = tokio::time::timeout(E2E_EVENTUALLY, async {
+        loop {
+            if let Some(generation) = handle.current_generation().await
+                && generation > initial_generation
+            {
+                break generation;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("fixture Agent failed to reconnect after in-flight loss")?;
+    assert!(next_generation > initial_generation);
+    let quarantine = handle
+        .desktop_quarantine()
+        .await
+        .context("in-flight loss must leave quarantine")?;
+    assert_eq!(quarantine.operation_id, disconnected_id);
+    assert_eq!(quarantine.owner, alice);
+    assert!(matches!(
+        quarantine.reason,
+        IndeterminateReason::ConnectionLost | IndeterminateReason::CancellationUnproven
+    ));
+    let recovery = handle
+        .operation_recovery_as(alice.clone(), &disconnected_id)
+        .await?;
+    assert_eq!(recovery.state, HubOperationState::Indeterminate);
+    assert_eq!(std::fs::read_to_string(&drag_marker)?.lines().count(), 2);
+    // A new mutation is blocked, even with a fresh operation ID.
+    let blocked = handle
+        .start_command_as(
+            alice.clone(),
+            DeviceCommand::PointerDrag {
+                from_x: 10,
+                from_y: 10,
+                to_x: 20,
+                to_y: 20,
+                duration_ms: 10_000,
+            },
+        )
+        .await;
+    match blocked {
+        Ok(pending) => assert!(matches!(
+            pending.wait().await,
+            Err(HubCommandError::DeviceIndeterminate { .. })
+        )),
+        Err(HubCommandError::DeviceIndeterminate { .. }) => {}
+        other => panic!(
+            "unexpected mutation admission after loss: {}",
+            if other.is_err() {
+                "other refusal"
+            } else {
+                "admitted"
+            }
+        ),
+    }
+    assert_eq!(std::fs::read_to_string(&drag_marker)?.lines().count(), 2);
+
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(3), agent_task).await;
     server.abort();

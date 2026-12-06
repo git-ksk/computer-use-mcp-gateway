@@ -133,7 +133,7 @@ ref公開後の端末状態変化は起こり得るため、後続の利用時�
 自動retryは導入しない。明示キャンセルはdispatch前と実行中に確認する。
 隔離TLS Hub/Agent統合試験で、解析完了後のHTTP応答喪失、Agent再接続、
 新旧Contextの並行要求、新世代での主体別上限枠の全回復、隔離なしを確認した。
-dispatch中の切断・キャンセル競合とMac実機回帰は別途受入試験で検証する。
+別の隔離Desktop境界試験で、バックエンド到達済みdragのAgent通信切断と所有者キャンセルを競合させ、再接続後もIndeterminate・隔離・再実行禁止が維持されることを確認した。Mac実機回帰は別途受入試験で検証する。
 
 ## Backend-neutral UI と coordinate model
 
