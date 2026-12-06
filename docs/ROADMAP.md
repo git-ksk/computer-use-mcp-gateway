@@ -93,7 +93,7 @@ Until those conditions are met, keep V1 narrow and regression-only; do not expan
 2. **`v0.7.0 — Operator Ergonomics & Recovery Evidence` — released.** #342, #295, #304, #289, #290, and #347 are complete; see [`v2/V2_070_RELEASE_SCOPE.md`](v2/V2_070_RELEASE_SCOPE.md).
 3. **`v0.8.0 — Backend Portability & Recovery Safety` — released.** #377, #379, #380, and #222 are complete; see [`v2/V2_080_RELEASE_SCOPE.md`](v2/V2_080_RELEASE_SCOPE.md). This remains bounded portability/recovery-safety work rather than a generic provider, VM, or fleet product, and does not weaken authorization, privacy, quarantine, or no-auto-replay semantics.
 4. **`v0.9.0 — Privacy-safe Auditability & Recovery Resilience`** — #419 bounded operation intent and keyed HMAC comparison, #415 terminal-evidence resilience under storage pressure and typed observations, #426 reviewed continuation-design GO/NO-GO, and final gate #422. No automatic or blanket unknown-Shell clearance, replay, or guessed historical outcome. #420 remains separate unassigned security research.
-5. **`v0.10.0 — Legacy V1 Retirement`** — deliberate retirement of `v1_gateway`, including resolution/closure of V1-only upstream-blocked #14/#15. Removal remains conditional on confirming no supported deployment depends on V1 and intentionally migrating or archiving still-valuable regression fixtures.
+5. **`v0.10.0 — GUI Ergonomics, Performance & Legacy V1 Retirement`** — #433 CUMG-owned backend-neutral GUI execution and observation ergonomics, #432 measured latency and round-trip reduction, #412 reviewed Cua compatibility, and #354–#357 deliberate V1 retirement including #14/#15. Preserve deployment-dependency checks and migration/archive of useful regressions.
 6. **`v0.11.0 — Hosted Hub & Handoff`** — #215, #275, #276, #277, #282, #283, #391, #396, #353, and final acceptance #284. #276/#277 establish the reviewed Handoff dependency and hosted operator route; #282/#283 may then progress in parallel; #353 proves fail-closed secret/key rotation across hosted revision rollout; #284 is the required replacement/partition/physical-Handoff acceptance gate before hosted support can be advertised.
 
 ### v0.9.0: privacy-safe auditability and recovery resilience
@@ -108,10 +108,23 @@ Until those conditions are met, keep V1 narrow and regression-only; do not expan
 
 **Deferred research (#420):** Optional locally encrypted plaintext command retention is *not* the v0.9.0 default, and its threat model, user-presence decryption, key/expiry/backup implications and operator opt-in require a separate GO/NO-GO decision before any version assignment.
 
+### v0.10.0: GUI ergonomics, performance and V1 retirement
+
+CUMG owns its backend-neutral GUI API, execution control, UI state/delta and
+reference lifecycle, verification, authorization, audit and recovery. Cua
+Driver is a reference and replaceable physical backend, not the northbound
+contract. Reuse the existing adapter seam rather than copy provider APIs.
+
+- P0: #432 V2 latency baseline across loopback, proxy, Cloudflare Tunnel and client where observable; #433 design and evaluate scoped discovery + inspection, one action + post-action observation, bounded text/delta snapshots with explicit full resync, and simpler context/ref handling.
+- P1: #433 GO/NO-GO for a bounded typed sequence (per-step exact authorization, operation ID, durable evidence, fresh refs, explicit predicates, partial completion and stop on failure/ambiguity/cancellation); #432 optimize measured bottlenecks; #412 review and pin a tested Cua release and actionable mismatch diagnostics. No arbitrary provider batch, implicit retry, foreground or route escalation.
+- Retain #354–#356 and #14/#15 V1 retirement work; migrate/archive useful V1 performance and safety regressions.
+- #357 compares native click, input+verify and browser workflows under matched conditions (call count, bytes, latency, success) and gates exact grants, target/context binding, Handoff fences, quarantine/no replay, durability, backend neutrality, legacy V2 compatibility, real Mac, CI and paired upgrade/rollback. Thirty-percent improvements are provisional targets, not unmeasured promises.
+- P2: native GUI backend expansion remains research for v0.12.0 or later (no fixed version commitment). Hosted support remains v0.11.0. Do not duplicate implementations solely for independence.
+
 ### Release sequencing and already-merged Hosted components
 
 - **v0.9.0:** #419 and #415 implementation and the #426 reviewed design disposition are admitted; final release gate #422 must also pass. Already-merged Hosted schema, backend and scaffolding do not imply v0.9 Cloud Run support. Product Readiness must verify packaged defaults, capability exposure, migration/rollback, and the exact support boundary.
-- **v0.10.0:** V1 retirement is independent. Preserve or migrate V1 regression fixtures that protect hosted/Handoff/recovery safety before removing the legacy runtime.
+- **v0.10.0:** GUI/performance (#433/#432/#412) and V1 retirement share final gate #357. V1 retirement remains a distinct compatibility change. Preserve or migrate V1 regression fixtures that protect hosted/Handoff/recovery safety before removing the legacy runtime.
 - **v0.11.0:** Keep existing completed issues, in-flight PRs and Hosted evidence from the former v0.9 plan. Re-run Cloud Run, PostgreSQL writer fencing, WSS Handoff, key rotation, quarantine/no-replay, and final physical #284 acceptance against the post-v0.10 integrated candidate before advertising support. Historical v0.9 labels in older issues and PRs record the previous plan, not current support.
 
 A patch/minor must still satisfy the standing [`PRODUCT_READINESS.md`](PRODUCT_READINESS.md) gate. Optional provider/platform support stays withheld until its assigned release has the required evidence, and no version assignment weakens quarantine/no-auto-replay semantics.
@@ -212,11 +225,14 @@ This queue records the practical result of continued Handoff integration and phy
 
 ### Current open issue inventory
 
+- v0.10.0 GUI / performance: #433 (GUI contract), #432 (latency baseline and optimization), #412 (Cua compatibility), #357 (combined release gate).
+
+
 Every OPEN issue must appear in one of the buckets below or in another explicit roadmap section. The inventory describes admission and ordering; it does not imply that every open issue belongs to the next release.
 
 - **`v0.6.1 — Support Claim Expansion`:** #139 signed-token physical dogfood, #217 cross-platform recovery parity, #228 physical Linux FIDO2 UV acceptance, and #346 final support-claim gate.
 - **`v0.9.0 — Privacy-safe Auditability & Recovery Resilience`:** #419 typed intent and keyed request comparison; #415 evidence resilience and typed storage observations; #426 continuation-design GO/NO-GO; #422 final Product Readiness and Hosted-support-claim exclusion.
-- **`v0.10.0 — Legacy V1 Retirement`:** #14/#15 remain upstream-blocked while V1 exists; this release resolves or closes them as part of deliberate `v1_gateway` retirement rather than expanding V1.
+- **`v0.10.0 — GUI Ergonomics, Performance & Legacy V1 Retirement`:** #14/#15 remain upstream-blocked while V1 exists; this release resolves or closes them as part of deliberate `v1_gateway` retirement rather than expanding V1.
 - **`v0.11.0 — Hosted Hub & Handoff`:** #215 Cloud Run support gate, #275 Agent-owned Handoff topology, #276 reviewed Handoff consumer adoption, #277 hosted operator routing, #282 closed one-port ingress, #283 durable Hub state/writer-epoch fencing, #391 async PostgreSQL hosted Hub-state backend, #396 verified remote-PostgreSQL TLS, #353 hosted secret/key rotation acceptance, and #284 final replacement/partition/physical-Handoff acceptance. #407 concurrency headroom, #408 managed WSS transport, #409 PostgreSQL maintenance, and #410 secret volume graph are also required.
 - **Post-v0.9, no release assigned — security research:** #420 opt-in local encrypted raw-command history, subject to independent threat-model and operator admission; not committed for implementation.
 

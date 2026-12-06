@@ -93,7 +93,7 @@ V1 retirement は今後の simplification candidate として妥当ですが、�
 2. **`v0.7.0 — Operator Ergonomics & Recovery Evidence` — released。** #342 / #295 / #304 / #289 / #290 / #347 はcomplete。詳細は [`v2/V2_070_RELEASE_SCOPE.ja.md`](v2/V2_070_RELEASE_SCOPE.ja.md)。
 3. **`v0.8.0 — Backend Portability & Recovery Safety` — released。** #377 / #379 / #380 / #222 はcomplete。詳細は [`v2/V2_080_RELEASE_SCOPE.ja.md`](v2/V2_080_RELEASE_SCOPE.ja.md)。generic provider / VM / fleet productには拡張せず、authorization / privacy / quarantine / no-auto-replay semanticsも弱めません。
 4. **`v0.9.0 — Privacy-safe Auditability & Recovery Resilience`** — #419 の操作監査・keyed HMAC 照合、#415 の storage-pressure 時の terminal evidence 保全と typed observation、#426 の安全な continuation の設計 GO/NO-GO、release gate #422。任意 Shell の自動隔離解除・再実行・結果の推測は認めず、#420 は別の未割当研究とします。
-5. **`v0.10.0 — Legacy V1 Retirement`** — `v1_gateway`をdeliberateにretireし、V1-only upstream-blocked #14/#15もresolve/closeします。supported deploymentがV1に依存しないこと、価値の残るregression fixtureを意図的にmigrate/archiveすることをremoval条件とします。
+5. **`v0.10.0 — GUI Ergonomics, Performance & Legacy V1 Retirement`** — #433 CUMG 独自の backend-neutral GUI 実行・観測の簡素化、#432 実測に基づく遅延・往復削減、#412 Cua 互換性更新、#354–#357 V1 廃止を含みます。supported deployment の依存確認・有用な回帰 fixture の移行は維持します。
 6. **`v0.11.0 — Hosted Hub & Handoff`** — #215、#275、#276、#277、#282、#283、#391、#353、final acceptance #284。#276/#277でreviewed Handoff dependencyとhosted operator routeを固め、#282/#283はその後並行可能、#353でhosted revision rolloutを跨ぐsecret/key rotationのfail-closed acceptanceを行い、#284をreplacement / partition / physical-Handoffのrequired final gateとします。ここを通るまでhosted supportはadvertiseしません。
 
 ### v0.9.0: プライバシーを維持した監査・復旧耐性
@@ -108,10 +108,22 @@ V1 retirement は今後の simplification candidate として妥当ですが、�
 
 **将来調査（#420）:** raw command のローカル暗号化保持は v0.9.0 の標準機能に含めません。threat model、本人認証での復号、鍵・保存期限・バックアップへの影響、明示的 opt-in を評価し、別の GO/NO-GO 判断を経てから version を割り当てます。
 
+### v0.10.0: GUI 操作性・パフォーマンス改善と V1 廃止
+
+CUMG は独自の backend-neutral GUI 操作 API、実行制御、UI 状態/差分・参照管理、
+検証、認可、監査・復旧を所有します。Cua Driver は参考・交換可能な物理操作 backend
+であり、固有 wire/API を northbound contract にせず、既存 adapter seam を活用します。
+
+- P0: #432 の V2 latency baseline（loopback / proxy / Cloudflare Tunnel / client の計測可能な範囲）、#433 の scoped discovery + inspection、単一操作 + 操作後観測、bounded text/delta snapshot と明示 full resync、context/ref 簡素化を設計・評価します。
+- P1: #433 の bounded typed sequence（各 step の認可・operation ID・永続証跡、fresh ref、明示 predicate、部分完了、失敗/曖昧/取消時停止）を GO/NO-GO 評価。#432 の実測 bottleneck 最適化、#412 の検証済み Cua pin 更新と mismatch 診断を進めます。任意 backend batch や暗黙の再試行・foreground/route 切替は認めません。
+- V1 廃止の既存 #354–#356 と #14/#15 は維持し、有用な V1 性能・安全性試験を移行/保存します。
+- #357: native click / input+verify / browser workflow の呼び出し回数・bytes・latency・成功率を同条件比較し、exact grant、context/target binding、Handoff fence、quarantine/no replay、耐久性、backend neutrality、旧 V2 client 互換、実機・CI・paired upgrade/rollback を受入条件とします。30% 改善は暫定目標であり、未測定の性能を保証しません。
+- P2: native GUI backend 拡充は v0.12.0 以降の研究候補（version 未確定）。Hosted support は v0.11.0 のまま。独自性のためだけの重複実装は行いません。
+
 ### リリース順序・Hosted 実装の境界
 
 - **v0.9.0:** #419・#415 の実装と #426 の設計判定を scope とし、release gate #422 の完了も必須です。`main` に既にマージされた Hosted 関連の schema / scaffold / backend の存在は、Cloud Run の support claim にはなりません。正式な packaged default、feature gate、状態互換性、migration / rollback を Product Readiness で確認します。
-- **v0.10.0:** V1 retirement は独立した互換性変更です。v0.11.0 で必要な recovery / Handoff / hosted 回帰テストを移行・保存してから、V1 fixture を削除します。
+- **v0.10.0:** GUI/性能改善 (#433/#432/#412) と V1 retirement を統合し、#357 で受入します。V1 retirement は独立した互換性変更です。v0.11.0 で必要な recovery / Handoff / hosted 回帰テストを移行・保存してから、V1 fixture を削除します。
 - **v0.11.0:** 旧 v0.9.0 Hosted track の実装、完了済 Issue、未マージ PR、実環境検証履歴を維持します。post-v0.10 の最終 release candidate で PostgreSQL writer fencing、Cloud Run、Handoff、secret rotation、隔離・no-replay、物理環境の #284 acceptance を再検証し、証拠が揃ってから support claim を有効にします。historical issue/PR の旧番号は過去の計画の記録です。
 
 各patch/minorは引き続きstanding [`PRODUCT_READINESS.ja.md`](PRODUCT_READINESS.ja.md) gateを満たす必要があります。optional provider/platform supportはassigned releaseでrequired evidenceが揃うまでwithholdし、version割当を理由にquarantine/no-auto-replay semanticsを弱めません。
@@ -212,11 +224,14 @@ Hosted extension は [`v2/V2_HOSTED_HANDOFF_TOPOLOGY.ja.md`](v2/V2_HOSTED_HANDOF
 
 ### 現在の open issue inventory
 
+- v0.10.0 GUI / 性能: #433 (GUI contract)、#432 (遅延計測・最適化)、#412 (Cua 互換性)、#357 (統合 release gate)。
+
+
 すべての OPEN issue は、下記 bucket または別の explicit roadmap section のどこかに現れる必要があります。この inventory は admission / ordering を表し、すべての OPEN issue が次 release に入ることを意味しません。
 
 - **`v0.6.1 — Support Claim Expansion`:** #139 signed-token physical dogfood、#217 cross-platform recovery parity、#228 physical Linux FIDO2 UV acceptance、#346 final support-claim gate。
 - **`v0.9.0 — Privacy-safe Auditability & Recovery Resilience`:** #419 typed intent / keyed request 比較、#415 証跡保全と typed storage observation、#426 continuation 設計 GO/NO-GO、#422 final Product Readiness と Hosted support claim 除外。
-- **`v0.10.0 — Legacy V1 Retirement`:** #14/#15 はV1が存在する間はupstream-blockedのまま扱い、V1を拡張するのではなくdeliberateな`v1_gateway` retirementの一部としてresolve/closeします。
+- **`v0.10.0 — GUI Ergonomics, Performance & Legacy V1 Retirement`:** #14/#15 はV1が存在する間はupstream-blockedのまま扱い、V1を拡張するのではなくdeliberateな`v1_gateway` retirementの一部としてresolve/closeします。
 - **`v0.11.0 — Hosted Hub & Handoff`:** #215 Cloud Run support gate、#275 Agent-owned Handoff topology、#276 reviewed Handoff consumer adoption、#277 hosted operator routing、#282 closed one-port ingress、#283 durable Hub state / writer-epoch fencing、#391 async PostgreSQL hosted Hub-state backend、#353 hosted secret/key rotation acceptance、#284 final replacement / partition / physical-Handoff acceptance。#407 concurrency headroom、#408 managed WSS、#409 PostgreSQL maintenance、#410 secret volume graph も必須。
 - **Post-v0.9、release 未割当の security research:** #420 ローカルでの raw command 暗号化保持は threat model と operator admission が完了するまで実装計画に含めません。
 
