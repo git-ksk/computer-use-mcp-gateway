@@ -4,7 +4,7 @@
 
 CUMG は Semantic Versioning を採用し、pre-1.0 policy を明示します。
 
-現在の released line は **0.8.x** です。`v0.8.0` が released Backend Portability & Recovery Safety baseline です。
+release line は **0.9.x** です。`v0.9.0` が Privacy-safe Auditability & Recovery Resilience baseline で、source-only pre-release として公開します。
 
 ## Version format
 
@@ -141,6 +141,6 @@ final release 前に candidate build の validation が必要な場合だけ Sem
 
 `CHANGELOG.md` は release-oriented であり、commit log の複製ではありません。user/operator に重要な capability、compatibility、migration、security、supported-backend、reliability/operations、acceptance change を記載します。routine internal refactor と purely editorial change は、release claim に実質的な影響がない限り個別 bullet を必要としません。
 
-v0.9.0 開発候補の #419 は durable execution-safety schema v16 を導入します。effectful MCP tool の optional `operation_purpose` は固定 v1 enum で、未指定は inspection で `unspecified` と表示します。過去の操作へ遡及記録せず、自由記述・秘密情報・実行証明・認可・replay authority として扱いません。v1–v15 の reader 互換を維持し、目的記録を持つ checkpoint の旧 schema への downgrade は拒否します。live Hub-Agent schema は変更しません。
+v0.9.0 の #419 は durable execution-safety schema v16 を導入します。effectful MCP tool の optional `operation_purpose` は固定 v1 enum で、未指定は inspection で `unspecified` と表示します。過去の操作へ遡及記録せず、自由記述・秘密情報・実行証明・認可・replay authority として扱いません。v1–v15 の reader 互換を維持し、目的記録を持つ checkpoint の旧 schema への downgrade は拒否します。live Hub-Agent schema は変更しません。
 
-v0.9.0 開発候補の #415 は型付き storage_capacity を追加し、live control/capability schema を 13/9 に更新します。registry/Hub-Agent schema は 8/6 のままです。旧 schema 8 の永続化済み capability advertisement は復元時に破棄し、接続時に新 schema を要求します。Hub/Agent/signer/operator tool を同じ版へ更新し、新 capability を必要な principal/device と signer policy に明示的に許可してください。自動権限付与は行いません。
+v0.9.0 の #415 は型付き storage_capacity を追加し、live control/capability schema を 13/9 に更新します。registry/Hub-Agent schema は 8/6 のままです。旧 schema 8 の永続化済み capability advertisement は復元時に破棄し、接続時に新 schema を要求します。Hub/Agent/signer/operator tool を同じ版へ更新し、新 capability を必要な principal/device と signer policy に明示的に許可してください。自動権限付与は行いません。

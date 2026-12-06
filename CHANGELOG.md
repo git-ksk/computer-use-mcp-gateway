@@ -1,21 +1,23 @@
 # Changelog
 
-## v0.9.0 — Unreleased
+## v0.9.0 — 2026-12-06
 
-Privacy-safe Auditability & Recovery Resilience development candidate.
-Not a release or an installed-runtime acceptance claim.
+Privacy-safe Auditability & Recovery Resilience. Source-only pre-release; verified candidate archives remain acceptance evidence.
 
 - #419: optional allowlisted operation purpose, owner-private keyed comparison, bounded configured-file and live-handler key diagnostics, and private install/upgrade/backup lifecycle.
 - #415: verified bounded Agent terminal-evidence reserve with rate-limited rearming; one checkpoint-only retry on prepublication storage-full failure, and signed exact-proof reconciliation without command replay.
 - #415: authorized typed storage capacity observation and local no-checkpoint emergency diagnosis. Full state-volume exhaustion can still prevent remote durable admission.
-- #426: design disposition proposes no blanket clearance of arbitrary unknown Shell operations. Existing quarantine and no-replay remain in force if authoritative evidence is unavailable.
+- #426: design disposition rejects blanket clearance of arbitrary unknown Shell operations. Existing quarantine and no-replay remain in force if authoritative evidence is unavailable.
 - Live control/capability/registry/Hub-Agent pairing changes to 13/9/8/6; durable execution-safety is v16. Upgrade paired components, explicitly configure new grants, and do not downgrade by discarding evidence.
 - Update Rustls to 0.23.46 and rustls-webpki to 0.103.16 (#424 security remediation).
 - Hosted Hub/Handoff support claims remain deferred to v0.11.0; V1 retirement remains v0.10.0. No new default hosted deployment or recovery authority.
 
-Release gate #422 remains open: signed installed Mac upgrade/rollback, final
-cross-platform CI, physical acceptance and reviewed design/safety disposition
-are required. Physical APFS pressure with a larger replay ledger demonstrated
+The installed single-Mac candidate upgrade from v0.5.0 and authenticated MCP
+dogfood passed. Actual v0.8.0-generated state migration to v16, old-reader
+rejection and paired archived-state readability passed in an isolated fixture.
+No live rollback over post-upgrade operations was performed. See
+[release scope and acceptance](docs/v2/V2_090_RELEASE_SCOPE.md) for limitations.
+Physical APFS pressure with a larger replay ledger demonstrated
 actual pre-publication ENOSPC, a single reserve-backed checkpoint retry and
 exact proof/replay-barrier restoration. HFS+ zero-free-byte reserve retry,
 reserve depletion, result loss, restart and reconciliation were demonstrated.

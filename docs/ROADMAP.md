@@ -2,7 +2,7 @@
 
 > English is the canonical documentation. [日本語版 / Japanese translation](ROADMAP.ja.md)
 
-Status as of 2026-10-27: **V1 remains a legacy/regression surface; V2 is the recommended runtime; `v0.8.0` Backend Portability & Recovery Safety remains the released baseline. Current numbered release planning extends through `v0.11.0`; the unfinished `v0.6.1` support-claim evidence track remains separate. Optional encrypted raw-command research (#420) is explicitly unassigned.**
+Status as of 2026-12-06: **V1 remains a legacy/regression surface; V2 is the recommended runtime; `v0.9.0` Privacy-safe Auditability & Recovery Resilience is the release baseline. Current numbered release planning extends through `v0.11.0`; the unfinished `v0.6.1` support-claim evidence track remains separate. Optional encrypted raw-command research (#420) is explicitly unassigned.**
 
 This roadmap describes current maintenance priorities, admission rules for future public-contract work, and the path toward a stable 1.x contract. It is not a promise that every candidate feature will ship, and release numbers are not assigned merely because a roadmap section exists.
 
@@ -34,7 +34,11 @@ An ambiguous state-changing operation is never automatically retried or replayed
 
 The completed V1/V2 implementation history and acceptance evidence remain available through [`V1_ACCEPTANCE.md`](V1_ACCEPTANCE.md), [`v2/STATUS.md`](v2/STATUS.md), [`v2/acceptance/`](v2/acceptance/), and [`archive/`](archive/). This file intentionally focuses on work that is still relevant after the V2 closeout.
 
-## Released baseline: `0.8.x`
+## Release baseline: `0.9.x`
+
+See [V2_090_RELEASE_SCOPE.md](v2/V2_090_RELEASE_SCOPE.md) for v0.9.0 scope and acceptance evidence.
+
+## Historical baseline: `0.8.x`
 
 `v0.8.0` is the released **Backend Portability & Recovery Safety** baseline. Its admitted scope completes #377 authoritative Hub pre-enqueue non-delivery settlement, #379 structured semantic-refusal remediation, #380 explicit constrained execution-environment/PATH semantics, and #222 second-real-backend portability evidence. The exact release scope, durable-state migration/rollback boundary, and withheld support claims are recorded in [`v2/V2_080_RELEASE_SCOPE.md`](v2/V2_080_RELEASE_SCOPE.md). Historical `v0.7.0` and `v0.6.0` release scopes remain recorded in [`v2/V2_070_RELEASE_SCOPE.md`](v2/V2_070_RELEASE_SCOPE.md) and [`v2/V2_060_RELEASE_SCOPE.md`](v2/V2_060_RELEASE_SCOPE.md).
 
@@ -83,7 +87,7 @@ Until those conditions are met, keep V1 narrow and regression-only; do not expan
 
 ## Numbered post-v0.6 release boundaries
 
-`v0.8.0` is now the released and frozen **Backend Portability & Recovery Safety** baseline. These assignments are scope boundaries, not calendar promises. The still-open v0.6.1 support-claim evidence track is independent and is not a prerequisite for v0.7.0; unfinished claims are not imported into the newer release. If completing that track would newly widen the advertised support contract after v0.7, apply [`VERSIONING.md`](VERSIONING.md) and reassign publication to an appropriate later MINOR rather than forcing an obsolete patch number.
+`v0.8.0` is the historical and frozen **Backend Portability & Recovery Safety** baseline. These assignments are scope boundaries, not calendar promises. The still-open v0.6.1 support-claim evidence track is independent and is not a prerequisite for v0.7.0; unfinished claims are not imported into the newer release. If completing that track would newly widen the advertised support contract after v0.7, apply [`VERSIONING.md`](VERSIONING.md) and reassign publication to an appropriate later MINOR rather than forcing an obsolete patch number.
 
 1. **`v0.6.1 — Support Claim Expansion` evidence track** — #139 signed-token physical dogfood, #217 cross-platform recovery parity, #228 physical Linux FIDO2 UV acceptance, and final gate #346. It remains open and withheld; it does not retroactively widen v0.6.0 or v0.7.0.
 2. **`v0.7.0 — Operator Ergonomics & Recovery Evidence` — released.** #342, #295, #304, #289, #290, and #347 are complete; see [`v2/V2_070_RELEASE_SCOPE.md`](v2/V2_070_RELEASE_SCOPE.md).

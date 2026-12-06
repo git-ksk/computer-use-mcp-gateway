@@ -2,7 +2,7 @@
 
 > この日本語版は [`ROADMAP.md`](ROADMAP.md) の翻訳です。**英語版を canonical（正典）とし、解釈に差がある場合は英語版を優先します。**
 
-2026-10-27 時点の status: **V1 は legacy/regression surface、推奨 runtime は V2、`v0.8.0` Backend Portability & Recovery Safety が引き続き released baseline です。numbered release planning は `v0.11.0` まで設定し、unfinished な `v0.6.1` support-claim evidence track は別枠です。optional な raw-command 暗号化保存の調査（#420）は release 未割当です。**
+2026-12-06 時点の status: **V1 は legacy/regression surface、推奨 runtime は V2、`v0.9.0` Privacy-safe Auditability & Recovery Resilience が release baseline です。numbered release planning は `v0.11.0` まで設定し、unfinished な `v0.6.1` support-claim evidence track は別枠です。optional な raw-command 暗号化保存の調査（#420）は release 未割当です。**
 
 この roadmap は、現在の maintenance priority、将来の public-contract work を採用するための rule、stable 1.x contract へ進む条件を定義します。candidate feature がすべて ship するという約束ではなく、roadmap section が存在するだけで release number を割り当てることもありません。
 
@@ -34,7 +34,11 @@ completion provable?
 
 完了済みの V1/V2 implementation history と acceptance evidence は [`V1_ACCEPTANCE.md`](V1_ACCEPTANCE.md)、[`v2/STATUS.md`](v2/STATUS.md)、[`v2/acceptance/`](v2/acceptance/)、[`archive/`](archive/) に残しています。この file は V2 closeout 後も relevant な work に意図的に絞ります。
 
-## Released baseline: `0.8.x`
+## Release baseline: `0.9.x`
+
+`v0.9.0` の scope・受入証跡は [V2_090_RELEASE_SCOPE.ja.md](v2/V2_090_RELEASE_SCOPE.ja.md) に記録します。
+
+## Historical baseline: `0.8.x`
 
 `v0.8.0` が released **Backend Portability & Recovery Safety** baseline です。admitted scopeは #377 authoritative Hub pre-enqueue non-delivery settlement、#379 structured semantic-refusal remediation、#380 explicit constrained execution-environment/PATH semantics、#222 second-real-backend portability evidence を完了します。exact release scope / durable-state migration・rollback / withheld support claim は [`v2/V2_080_RELEASE_SCOPE.ja.md`](v2/V2_080_RELEASE_SCOPE.ja.md) に記録します。historical `v0.7.0` / `v0.6.0` scope は [`v2/V2_070_RELEASE_SCOPE.ja.md`](v2/V2_070_RELEASE_SCOPE.ja.md) / [`v2/V2_060_RELEASE_SCOPE.ja.md`](v2/V2_060_RELEASE_SCOPE.ja.md) に残します。
 
@@ -83,7 +87,7 @@ V1 retirement は今後の simplification candidate として妥当ですが、�
 
 ## Post-v0.6 の numbered release boundary
 
-`v0.8.0` は released / frozen の **Backend Portability & Recovery Safety** baseline です。これらのversion assignmentはscope boundaryでありcalendar promiseではありません。still-openのv0.6.1 support-claim evidence trackは独立しておりv0.7.0のprerequisiteではなく、unfinished claimをnewer releaseへ暗黙importしません。そのtrack完了がv0.7以降にadvertised support contractを新しく広げる場合は [`VERSIONING.ja.md`](VERSIONING.ja.md) に従い、obsoleteなpatch numberを強制せずappropriate later MINORへpublicationを再割当します。
+`v0.8.0` は historical / frozen の **Backend Portability & Recovery Safety** baseline です。これらのversion assignmentはscope boundaryでありcalendar promiseではありません。still-openのv0.6.1 support-claim evidence trackは独立しておりv0.7.0のprerequisiteではなく、unfinished claimをnewer releaseへ暗黙importしません。そのtrack完了がv0.7以降にadvertised support contractを新しく広げる場合は [`VERSIONING.ja.md`](VERSIONING.ja.md) に従い、obsoleteなpatch numberを強制せずappropriate later MINORへpublicationを再割当します。
 
 1. **`v0.6.1 — Support Claim Expansion` evidence track** — #139 signed-token physical dogfood、#217 cross-platform recovery parity、#228 physical Linux FIDO2 UV acceptance、final gate #346。open / withheldのままで、v0.6.0やv0.7.0を遡及拡大しません。
 2. **`v0.7.0 — Operator Ergonomics & Recovery Evidence` — released。** #342 / #295 / #304 / #289 / #290 / #347 はcomplete。詳細は [`v2/V2_070_RELEASE_SCOPE.ja.md`](v2/V2_070_RELEASE_SCOPE.ja.md)。

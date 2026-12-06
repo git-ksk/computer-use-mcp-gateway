@@ -4,7 +4,7 @@
 
 CUMG uses Semantic Versioning with an explicit pre-1.0 policy.
 
-Current released line: **0.8.x**. `v0.8.0` is the released Backend Portability & Recovery Safety baseline.
+Release line: **0.9.x**. `v0.9.0` is the Privacy-safe Auditability & Recovery Resilience baseline; publication is source-only pre-release.
 
 ## Version shape
 
@@ -141,6 +141,6 @@ Use SemVer pre-release identifiers only when a candidate build needs validation 
 
 `CHANGELOG.md` is release-oriented, not a duplicate commit log. Include user/operator-relevant capability, compatibility, migration, security, supported-backend, reliability/operations, and acceptance changes. Routine internal refactors and purely editorial changes do not need individual bullets unless they materially affect a release claim.
 
-The v0.9.0 development candidate (#419) introduces execution-safety schema v16 and optional effectful MCP `operation_purpose`, a closed v1 enumeration. Missing labels are shown as `unspecified` in owner-local inspection; no historical backfill, arbitrary free text, secret content, execution proof, authorization, or replay authority is introduced. The new reader accepts historical v1–v15 state; downgrade that would discard stored purpose metadata is refused. The outer Hub-Agent transport schema is unchanged; #415 advances the nested control/capability pairing to 13/9.
+The v0.9.0 release (#419) introduces execution-safety schema v16 and optional effectful MCP `operation_purpose`, a closed v1 enumeration. Missing labels are shown as `unspecified` in owner-local inspection; no historical backfill, arbitrary free text, secret content, execution proof, authorization, or replay authority is introduced. The new reader accepts historical v1–v15 state; downgrade that would discard stored purpose metadata is refused. The outer Hub-Agent transport schema is unchanged; #415 advances the nested control/capability pairing to 13/9.
 
-The v0.9.0 development candidate (#415) adds typed storage_capacity and advances live control/capability schemas to 13/9; registry/Hub-Agent remain 8/6. Persisted schema-8 advertisements are discarded on restore; a fresh Agent must advertise schema 9. Upgrade Hub/Agent/signer/operator tooling together. Explicitly grant the new capability to the intended principal/device and signer policy; no automatic authority expansion.
+The v0.9.0 release (#415) adds typed storage_capacity and advances live control/capability schemas to 13/9; registry/Hub-Agent remain 8/6. Persisted schema-8 advertisements are discarded on restore; a fresh Agent must advertise schema 9. Upgrade Hub/Agent/signer/operator tooling together. Explicitly grant the new capability to the intended principal/device and signer policy; no automatic authority expansion.
