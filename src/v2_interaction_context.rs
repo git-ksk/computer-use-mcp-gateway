@@ -391,7 +391,20 @@ impl ScopedBackendRefRegistry {
         kind: ScopedRefKind,
         backend_ref: &str,
     ) -> Result<String, ScopedRefError> {
-        if backend_ref.is_empty() || backend_ref.len() > MAX_BACKEND_REF_BYTES {
+        Ok(self.mint_many(context, &[(kind, backend_ref)])?.remove(0))
+    }
+
+    /// All-or-nothing ref allocation. Avoid a quota scan per snapshot element
+    /// and never leave unreachable refs after a rejected snapshot.
+    pub fn mint_many(
+        &mut self,
+        context: &InteractionContextBinding,
+        requested: &[(ScopedRefKind, &str)],
+    ) -> Result<Vec<String>, ScopedRefError> {
+        if requested
+            .iter()
+            .any(|(_, raw)| raw.is_empty() || raw.len() > MAX_BACKEND_REF_BYTES)
+        {
             return Err(ScopedRefError::InvalidBackendRef);
         }
         let count = self
@@ -399,15 +412,17 @@ impl ScopedBackendRefRegistry {
             .values()
             .filter(|reference| reference.context_id == context.id.as_str())
             .count();
-        if count >= self.max_refs_per_context {
+        if requested.len() > self.max_refs_per_context.saturating_sub(count) {
             return Err(ScopedRefError::RefLimitExceeded);
         }
-        for _ in 0..4 {
-            let public_ref = random_id("ref_");
-            if self.refs.contains_key(&public_ref) {
-                continue;
-            }
-            self.refs.insert(
+        let mut pending = HashMap::with_capacity(requested.len());
+        let mut public_refs = Vec::with_capacity(requested.len());
+        for &(kind, backend_ref) in requested {
+            let public_ref = (0..4)
+                .map(|_| random_id("ref_"))
+                .find(|id| !self.refs.contains_key(id) && !pending.contains_key(id))
+                .ok_or(ScopedRefError::IdentifierCollision)?;
+            pending.insert(
                 public_ref.clone(),
                 ScopedBackendRef {
                     public_ref: public_ref.clone(),
@@ -419,9 +434,10 @@ impl ScopedBackendRefRegistry {
                     backend_ref: backend_ref.to_owned(),
                 },
             );
-            return Ok(public_ref);
+            public_refs.push(public_ref);
         }
-        Err(ScopedRefError::IdentifierCollision)
+        self.refs.extend(pending);
+        Ok(public_refs)
     }
 
     pub fn consume_many(
@@ -568,6 +584,65 @@ mod tests {
             max_lifetime_ms: 1_000,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn snapshot_batch_allocation_is_atomic_and_preserves_existing_refs() {
+        let context = manager()
+            .open(&principal("alice"), "device", 1, 1, 1)
+            .unwrap();
+        let mut refs = ScopedBackendRefRegistry::new(3).unwrap();
+        let existing = refs
+            .mint(&context, ScopedRefKind::Element, "existing")
+            .unwrap();
+        assert_eq!(
+            refs.mint_many(
+                &context,
+                &[
+                    (ScopedRefKind::Snapshot, "snapshot"),
+                    (ScopedRefKind::Element, ""),
+                ]
+            ),
+            Err(ScopedRefError::InvalidBackendRef)
+        );
+        assert_eq!(refs.len(), 1);
+        assert_eq!(
+            refs.mint_many(
+                &context,
+                &[
+                    (ScopedRefKind::Snapshot, "snapshot"),
+                    (ScopedRefKind::Element, "one"),
+                    (ScopedRefKind::Element, "two"),
+                ]
+            ),
+            Err(ScopedRefError::RefLimitExceeded)
+        );
+        assert_eq!(refs.len(), 1);
+        let batch = refs
+            .mint_many(
+                &context,
+                &[
+                    (ScopedRefKind::Snapshot, "snapshot"),
+                    (ScopedRefKind::Element, "one"),
+                ],
+            )
+            .unwrap();
+        assert_eq!(refs.len(), 3);
+        assert_eq!(
+            refs.resolve(&batch[0], &context, ScopedRefKind::Snapshot)
+                .unwrap(),
+            "snapshot"
+        );
+        assert_eq!(
+            refs.resolve(&batch[1], &context, ScopedRefKind::Element)
+                .unwrap(),
+            "one"
+        );
+        assert_eq!(
+            refs.resolve(&existing, &context, ScopedRefKind::Element)
+                .unwrap(),
+            "existing"
+        );
     }
 
     #[test]

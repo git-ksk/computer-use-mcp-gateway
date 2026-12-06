@@ -146,6 +146,25 @@ use the original two-call workflow. This is not evidence of a 50% reduction
 across an entire GUI task; matched task-level and real-Mac measurements remain
 part of #433 acceptance.
 
+### Shared interaction-state consistency
+
+The live session read and context prune/fence/validation/publication use one
+northbound state transaction, with backend cleanup outside the state lock
+even when the update fails. Both native inspection paths require an exact
+target and atomically allocate the whole native snapshot ref batch; invalid
+or over-quota batches publish nothing. Reference-bearing Browser results
+and staged upload refs use the same live context guard. If a post-execution
+Browser projection fails, the existing operation ID is preserved for recovery;
+an effect is never replayed to obtain a replacement result.
+
+Refs can become stale after publication because the device can change at
+any time. Every later use still requires the existing validation, exact
+capability and session fences. Dropped transports remain subject to the
+existing bounded, lazily pruned context lifetime; no new background retry
+or cleanup worker is introduced. Explicit cancellation is checked before
+dispatch and during execution. Abrupt transport-loss/reconnect timing and
+real-Mac regression remain acceptance tests.
+
 ## Scoped backend references
 
 Raw backend snapshot/element handles never become northbound action authority. `inspect_window`

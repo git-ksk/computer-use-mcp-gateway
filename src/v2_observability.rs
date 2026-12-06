@@ -196,6 +196,14 @@ impl LatencyStage {
     }
 }
 
+// Explicit millisecond bounds cover sub-ms signing and persistence, the
+// 200ms local observation goal, and seconds-long end-to-end tails.
+const STAGE_LATENCY_BUCKETS_MS: &[f64] = &[
+    0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 50.0, 75.0, 100.0, 125.0, 150.0, 175.0, 200.0,
+    225.0, 250.0, 300.0, 400.0, 500.0, 750.0, 1000.0, 1500.0, 2000.0, 3000.0, 4000.0, 5000.0,
+    10000.0, 30000.0, 60000.0,
+];
+
 static STAGE_HISTOGRAMS: OnceLock<[Histogram<f64>; LatencyStage::ALL.len()]> = OnceLock::new();
 
 fn init_stage_histograms() {
@@ -205,6 +213,7 @@ fn init_stage_histograms() {
             meter
                 .f64_histogram(stage.metric_name())
                 .with_unit("ms")
+                .with_boundaries(STAGE_LATENCY_BUCKETS_MS.to_vec())
                 .build()
         })
     });
@@ -588,6 +597,18 @@ mod tests {
         ] {
             assert!(!METRIC_ATTRIBUTE_KEYS.contains(&forbidden));
         }
+    }
+
+    #[test]
+    fn stage_latency_buckets_cover_acceptance_and_submillisecond_work() {
+        assert!(
+            STAGE_LATENCY_BUCKETS_MS
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
+        );
+        assert!(STAGE_LATENCY_BUCKETS_MS.contains(&200.0));
+        assert!(STAGE_LATENCY_BUCKETS_MS[0] < 1.0);
+        assert_eq!(STAGE_LATENCY_BUCKETS_MS.last(), Some(&60000.0));
     }
 
     #[test]

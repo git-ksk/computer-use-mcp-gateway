@@ -33,6 +33,18 @@ responses; p95 requires >=30 successes and p99 >=100. Failed or stopped samples 
 warmup failures are distinct from a complete successful profile. A benchmark tool
 success is not evidence of a GUI workflow's intended result.
 
+### Hardened measurement contract
+
+New reports identify `validation: typed-observation-v2`. The benchmark
+validates the JSON-RPC envelope, matching numeric ID, a single text result,
+and the typed observation (positive screen dimensions/scale; bounded
+nonnegative storage values with at least one available measurement).
+Empty or wrong-type success responses stop the run as invalid observations.
+The initial historical reports below predate this stricter validation;
+they are exploratory, not accepted before/after evidence. A smoke check
+against the installed v0.9.0 loopback proxy accepted one real response
+of each type with the stricter validator; this is not a percentile run.
+
 ## Initial real Mac observations (2026-12-06 JST)
 
 Installed release v0.9.0; release source dca63baa9a1d4a24fbfd7b47d3727bcde01ab546.
@@ -89,4 +101,7 @@ Agent persistence, Agent Computer Use (including staging/recovery), and Cua call
 (including lock wait/reconnect). They overlap and must not be summed or subtracted
 as mutually exclusive stage timings. Per-operation correlation, precise network
 and queue attribution, histogram export validation and measured overhead remain
-open. Histogram estimates are not exact sample quantiles.
+open. Histogram estimates are not exact sample quantiles. Explicit millisecond
+buckets now span 0.1–60,000 ms, including 125/150/175/200/225/250 ms to
+resolve the provisional 200 ms goal more closely. Actual exporter output
+and instrumentation overhead on an isolated candidate still require verification.

@@ -118,6 +118,21 @@ dispatch前にgeneration/revisionをfence、ref公開前に新Contextを再検�
 GUIタスク全体で50%削減を証明したわけではなく、同条件タスク比較・Mac実機測定は
 #433の残存受入条件です。
 
+## 共通Context整合性
+
+live session取得とContextのprune/fence/検証・ref公開を同じstate transactionで扱う。
+失敗時も無効化済みbackend sessionのcleanupをstate lock外で行う。
+Native snapshotは既存・新規Context経路とも正確な対象を検証し、
+ref一括登録は全件成功または全件未登録とする。Browserの参照付き結果と
+upload staging refにも同じ検証を適用する。Browser実行後の結果変換失敗は
+既存operation IDを保持し、結果を取り直すために操作を再実行しない。
+
+ref公開後の端末状態変化は起こり得るため、後続の利用時にも既存検証・
+正確なcapability・session fenceを維持する。通信切断でContextが残る場合は
+既存の上限・遅延pruneによる有効期限を利用し、追加のバックグラウンドworkerや
+自動retryは導入しない。明示キャンセルはdispatch前と実行中に確認する。
+通信喪失・再接続のタイミングおよびMac実機回帰は残存受入試験で検証する。
+
 ## Backend-neutral UI と coordinate model
 
 `InspectWindow` は AX/UIA/AT-SPI tree をそのまま転送しません。adapter は backend field を `UiRect`、`WindowInfo`、`UiElement`、semantic `UiRole` など bounded CUMG data に縮約します。unknown provider-specific role は backend vocabulary を外に漏らさず `other` に normalize します。

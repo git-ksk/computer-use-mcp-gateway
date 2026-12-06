@@ -38,7 +38,34 @@ def summarize(samples):
     }
 
 
-def response_outcome(body, content_type, request_id):
+def valid_observation(result, tool):
+    # The typed DeviceResult is carried in one text block. Count only a real,
+    # expected observation; an empty MCP success is not a successful measurement.
+    content = result.get("content")
+    if not isinstance(content, list) or len(content) != 1:
+        return False
+    block = content[0]
+    if not isinstance(block, dict) or block.get("type") != "text" or not isinstance(block.get("text"), str):
+        return False
+    payload = json.loads(block["text"])
+    if not isinstance(payload, dict):
+        return False
+    if tool == "get_screen_size":
+        return payload.get("type") == "screen_geometry" and all(
+            type(payload.get(key)) is int and 0 < payload[key] <= 2**32 - 1
+            for key in ("width_points", "height_points", "scale_factor_milli")
+        )
+    if tool == "storage_capacity":
+        keys = ("state_available_bytes", "temp_available_bytes")
+        return payload.get("type") == "storage_capacity" and all(
+            key in payload and (payload[key] is None or
+            (type(payload[key]) is int and 0 <= payload[key] <= 2**64 - 1))
+            for key in keys
+        ) and any(payload[key] is not None for key in keys)
+    return False
+
+
+def response_outcome(body, content_type, request_id, tool):
     try:
         if "application/json" in content_type:
             messages = [json.loads(body)]
@@ -59,6 +86,8 @@ def response_outcome(body, content_type, request_id):
         if len(matches) != 1:
             return "invalid_response"
         message = matches[0]
+        if message.get("jsonrpc") != "2.0" or type(message.get("id")) is not int:
+            return "invalid_response"
         if "error" in message:
             return "rpc_error"
         result = message.get("result")
@@ -66,7 +95,9 @@ def response_outcome(body, content_type, request_id):
             return "invalid_response"
         if result.get("isError") is True:
             return "tool_error"
-        return "ok" if isinstance(result.get("content"), list) else "invalid_response"
+        if "isError" in result and type(result["isError"]) is not bool:
+            return "invalid_response"
+        return "ok" if valid_observation(result, tool) else "invalid_observation"
     except (ValueError, UnicodeError, TypeError):
         return "invalid_response"
 
@@ -117,7 +148,7 @@ def measure(conn, path, tool, request_id, auth):
         elif response.status != 200:
             outcome = f"http_{response.status}"
         else:
-            outcome = response_outcome(body, response.getheader("Content-Type", ""), request_id)
+            outcome = response_outcome(body, response.getheader("Content-Type", ""), request_id, tool)
     except (OSError, http.client.HTTPException):
         outcome = "transport_error"
         conn.close()
@@ -171,7 +202,7 @@ def main():
     finally:
         conn.close()
     report = {"profile": args.profile, "tool": args.tool, "connection": args.connection,
-              "protocol": PROTOCOL, "requested_samples": args.samples,
+              "protocol": PROTOCOL, "validation": "typed-observation-v2", "requested_samples": args.samples,
               "warmup_connect_attempts": sum(s["connect_attempts"] for s in warmup),
               "interval_seconds": args.interval, "stop_reason": stop_reason, "warmup_failures": sum(s["outcome"] != "ok" for s in warmup),
               "timing_boundary": "client HTTP request through full response body",
