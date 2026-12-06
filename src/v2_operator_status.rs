@@ -406,13 +406,17 @@ pub fn apply_gateway_live_status(report: &mut OperatorStatusReport, live: &Gatew
         capability.class() == CapabilityClass::Observe
             && !matches!(
                 capability,
-                DeviceCapability::ReadFile | DeviceCapability::ListDirectory
+                DeviceCapability::ReadFile
+                    | DeviceCapability::ListDirectory
+                    | DeviceCapability::StorageCapacity
             )
     });
     let filesystem_observation = supports(|capability| {
         matches!(
             capability,
-            DeviceCapability::ReadFile | DeviceCapability::ListDirectory
+            DeviceCapability::ReadFile
+                | DeviceCapability::ListDirectory
+                | DeviceCapability::StorageCapacity
         )
     });
     let workspace_mutation =

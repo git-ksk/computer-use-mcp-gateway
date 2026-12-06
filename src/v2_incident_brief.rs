@@ -24,6 +24,8 @@ pub enum IncidentDiagnosticSource {
     MacosRunningBoard,
     Cua,
     CumgStructuredEvents,
+    AgentStateStorage,
+    AgentTempStorage,
 }
 
 impl IncidentDiagnosticSource {
@@ -33,6 +35,8 @@ impl IncidentDiagnosticSource {
             Self::MacosRunningBoard => "macos_runningboard",
             Self::Cua => "cua",
             Self::CumgStructuredEvents => "cumg_structured_events",
+            Self::AgentStateStorage => "agent_state_storage",
+            Self::AgentTempStorage => "agent_temp_storage",
         }
     }
 }
@@ -59,6 +63,9 @@ pub enum IncidentDiagnosticFinding {
     NoMatchingStructuredEventObserved,
     MatchingStructuredEventObserved,
     CollectorUnavailable,
+    StorageNormal,
+    StorageCritical,
+    StorageExhausted,
 }
 
 impl IncidentDiagnosticFinding {
@@ -74,6 +81,9 @@ impl IncidentDiagnosticFinding {
             Self::NoMatchingStructuredEventObserved => "no_matching_structured_event_observed",
             Self::MatchingStructuredEventObserved => "matching_structured_event_observed",
             Self::CollectorUnavailable => "collector_unavailable",
+            Self::StorageNormal => "storage_normal",
+            Self::StorageCritical => "storage_critical",
+            Self::StorageExhausted => "storage_exhausted",
         }
     }
 
@@ -106,6 +116,14 @@ impl IncidentDiagnosticFinding {
                 Self::NoSuccessResponseObserved
                     | Self::SuccessResponseObserved
                     | Self::FailureResponseObserved
+                    | Self::CollectorUnavailable
+            ),
+            IncidentDiagnosticSource::AgentStateStorage
+            | IncidentDiagnosticSource::AgentTempStorage => matches!(
+                self,
+                Self::StorageNormal
+                    | Self::StorageCritical
+                    | Self::StorageExhausted
                     | Self::CollectorUnavailable
             ),
             IncidentDiagnosticSource::CumgStructuredEvents => matches!(
@@ -356,7 +374,14 @@ pub fn parse_incident_diagnostics(
         .observations
         .into_iter()
         .map(|input| {
-            if input.collected_at_ms == 0 || !input.finding.allowed_for(input.source) {
+            if input.collected_at_ms == 0
+                || !input.finding.allowed_for(input.source)
+                || (matches!(
+                    input.source,
+                    IncidentDiagnosticSource::AgentStateStorage
+                        | IncidentDiagnosticSource::AgentTempStorage
+                ) && input.relation != IncidentDiagnosticRelation::CurrentState)
+            {
                 return Err(IncidentBriefError::InvalidDiagnostics);
             }
             let authority = if input.finding == IncidentDiagnosticFinding::CollectorUnavailable {
@@ -561,6 +586,10 @@ fn source_has_conflict(
                 IncidentDiagnosticFinding::NoSuccessResponseObserved,
             )
         }
+        // Capacity can change between current observations. It is never a
+        // historical command-result assertion or an execution contradiction.
+        IncidentDiagnosticSource::AgentStateStorage
+        | IncidentDiagnosticSource::AgentTempStorage => false,
         IncidentDiagnosticSource::CumgStructuredEvents => pair(
             IncidentDiagnosticFinding::MatchingStructuredEventObserved,
             IncidentDiagnosticFinding::NoMatchingStructuredEventObserved,
@@ -1110,6 +1139,37 @@ mod tests {
             parse_incident_diagnostics(json),
             Err(IncidentBriefError::InvalidDiagnostics)
         ));
+    }
+
+    #[test]
+    fn storage_context_is_current_observation_only_and_never_settlement_evidence() {
+        let input = serde_json::json!({
+            "schema_version": 1,
+            "observations": [{
+                "source": "agent_state_storage", "collected_at_ms": 1234,
+                "relation": "current_state", "finding": "storage_exhausted"
+            }]
+        });
+        let observations = parse_incident_diagnostics(&input.to_string()).unwrap();
+        assert_eq!(
+            observations[0].authority,
+            IncidentDiagnosticAuthority::ObservationalOnly
+        );
+        assert!(!observations[0].absence_of_evidence);
+        let baseline = compose_incident_brief(inspection("shell"), audit("shell"), vec![]).unwrap();
+        let brief =
+            compose_incident_brief(inspection("shell"), audit("shell"), observations).unwrap();
+        assert_eq!(brief.cumg, baseline.cumg);
+        assert_eq!(
+            brief.human_summary.decision_guidance,
+            baseline.human_summary.decision_guidance
+        );
+        let mut invalid = input.clone();
+        invalid["observations"][0]["relation"] = serde_json::json!("bounded_around_dispatch");
+        assert!(parse_incident_diagnostics(&invalid.to_string()).is_err());
+        invalid = input;
+        invalid["observations"][0]["finding"] = serde_json::json!("success_response_observed");
+        assert!(parse_incident_diagnostics(&invalid.to_string()).is_err());
     }
 
     #[test]

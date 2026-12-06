@@ -530,6 +530,7 @@ impl AgentService {
             DeviceCapability::ManagedJobObserve,
             DeviceCapability::ReadFile,
             DeviceCapability::ListDirectory,
+            DeviceCapability::StorageCapacity,
         ];
         if self.workspace_mutation.is_some() {
             supported.push(DeviceCapability::WriteWorkspaceFile);
@@ -2030,6 +2031,23 @@ impl AgentService {
                                         .await
                                         .map_err(|_| AgentOperationError::WorkerPanicked)
                                         .and_then(|result| result.map_err(AgentOperationError::Filesystem));
+                                        let _ = done.send(OperationCompletion {
+                                            operation_id: worker_operation_id,
+                                            device_generation: worker_generation,
+                                            outcome: AgentOperationOutcome::Result(result),
+                                        }).await;
+                                    });
+                                    ActiveCancellation::None
+                                }
+                                DeviceCommand::StorageCapacity => {
+                                    let state = self.config.state_dir.clone();
+                                    tokio::spawn(async move {
+                                        let result = tokio::task::spawn_blocking(move || {
+                                            DeviceResult::StorageCapacity {
+                                                state_available_bytes: fs2::available_space(&state).ok(),
+                                                temp_available_bytes: fs2::available_space(std::env::temp_dir()).ok(),
+                                            }
+                                        }).await.map_err(|_| AgentOperationError::WorkerPanicked);
                                         let _ = done.send(OperationCompletion {
                                             operation_id: worker_operation_id,
                                             device_generation: worker_generation,

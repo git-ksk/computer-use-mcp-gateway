@@ -706,3 +706,25 @@ when starting under pressure or on an unsupported filesystem/platform. It
 does not guarantee space for metadata, nor override quarantine or replay
 denial. Physical disk-full, reconnect and typed storage observation acceptance
 remain pending.
+
+#### Typed storage observation (#415)
+
+Use the MCP tool `storage_capacity` with an empty argument object rather than
+generic Shell for state and temporary filesystem capacity checks. It returns
+`state_available_bytes` and `temp_available_bytes` (null means unavailable).
+No path argument, filesystem traversal, write test, or raw error is returned.
+It requires an explicit `storage_capacity` grant in both northbound
+principal/device policy and the external signer policy. This is a recovery
+evidence-read capability, not settlement evidence; it leaves quarantine and
+replay denial intact. Mixed live control/capability versions fail closed.
+
+For owner-local incident diagnostics, the operator may record a current
+observation using source `agent_state_storage` or `agent_temp_storage`,
+relation `current_state`, and finding `storage_exhausted` (zero bytes),
+`storage_critical` (positive but below 64 MiB), `storage_normal` (at least
+64 MiB), or `collector_unavailable` (null). The existing bounded diagnostics
+document requires a collection timestamp. These are operator-supplied
+observational labels, not authenticated historical proof. A change in capacity
+between observations is not a contradiction of historical execution evidence.
+The storage tool does not assert directory writability or diagnose inode
+exhaustion.

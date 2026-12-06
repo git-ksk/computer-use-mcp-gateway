@@ -294,6 +294,7 @@ pub const fn capability_name(capability: DeviceCapability) -> &'static str {
         DeviceCapability::PlaywrightTestObserve => "playwright_test_observe",
         DeviceCapability::ReadFile => "read_file",
         DeviceCapability::ListDirectory => "list_directory",
+        DeviceCapability::StorageCapacity => "storage_capacity",
         DeviceCapability::WriteWorkspaceFile => "write_workspace_file",
         DeviceCapability::ListWindows => "list_windows",
         DeviceCapability::LaunchApplication => "launch_application",

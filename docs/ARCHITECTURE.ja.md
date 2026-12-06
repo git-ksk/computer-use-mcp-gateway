@@ -222,3 +222,11 @@ proof の保存前に storage-full が発生した場合だけ領域を解放し
 一度再試行します。操作の再実行や隔離解除は行いません。領域は一度限りで、
 起動時の容量不足・非対応 filesystem/platform では利用できません。
 実際の容量枯渇・再接続・型付き観測の受入は未完了です。
+
+型付き MCP tool `storage_capacity` は引数なしで Agent state/temp
+filesystem の空き bytes を返します。不明時は null、任意 path 指定や
+書込試験は行いません。専用 principal/device grant と signer policy の
+明示許可を必要とし、隔離中も recovery evidence-read として利用できます。
+incident diagnostics では current_state の容量分類だけを観測情報として
+記録でき、過去の実行結果・隔離解除・replay の証明には使いません。
+live schema は control 13 / capability 9 に更新します。

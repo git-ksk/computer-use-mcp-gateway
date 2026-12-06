@@ -1103,6 +1103,7 @@ fn capability_target_class(capability: DeviceCapability) -> &'static str {
         | DeviceCapability::PlaywrightTestObserve => "process",
         DeviceCapability::ReadFile
         | DeviceCapability::ListDirectory
+        | DeviceCapability::StorageCapacity
         | DeviceCapability::WriteWorkspaceFile => "filesystem",
         DeviceCapability::BrowserInspect
         | DeviceCapability::BrowserPrepare

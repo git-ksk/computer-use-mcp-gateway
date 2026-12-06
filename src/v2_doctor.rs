@@ -1065,13 +1065,17 @@ fn summarize_readiness(
         capability.class() == CapabilityClass::Observe
             && !matches!(
                 capability,
-                DeviceCapability::ReadFile | DeviceCapability::ListDirectory
+                DeviceCapability::ReadFile
+                    | DeviceCapability::ListDirectory
+                    | DeviceCapability::StorageCapacity
             )
     });
     let filesystem_observation_supported = capability_group_supported(capabilities, |capability| {
         matches!(
             capability,
-            DeviceCapability::ReadFile | DeviceCapability::ListDirectory
+            DeviceCapability::ReadFile
+                | DeviceCapability::ListDirectory
+                | DeviceCapability::StorageCapacity
         )
     });
     let workspace_mutation_supported = capability_group_supported(capabilities, |capability| {

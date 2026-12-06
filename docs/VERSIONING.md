@@ -140,3 +140,5 @@ Use SemVer pre-release identifiers only when a candidate build needs validation 
 ## Changelog rule
 
 `CHANGELOG.md` is release-oriented, not a duplicate commit log. Include user/operator-relevant capability, compatibility, migration, security, supported-backend, reliability/operations, and acceptance changes. Routine internal refactors and purely editorial changes do not need individual bullets unless they materially affect a release claim.
+
+The v0.9.0 development candidate (#415) adds typed storage_capacity and advances live control/capability schemas to 13/9; registry/Hub-Agent remain 8/6. Persisted schema-8 advertisements are discarded on restore; a fresh Agent must advertise schema 9. Upgrade Hub/Agent/signer/operator tooling together. Explicitly grant the new capability to the intended principal/device and signer policy; no automatic authority expansion.

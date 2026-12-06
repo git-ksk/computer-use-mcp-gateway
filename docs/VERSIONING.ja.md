@@ -140,3 +140,5 @@ final release 前に candidate build の validation が必要な場合だけ Sem
 ## Changelog rule
 
 `CHANGELOG.md` は release-oriented であり、commit log の複製ではありません。user/operator に重要な capability、compatibility、migration、security、supported-backend、reliability/operations、acceptance change を記載します。routine internal refactor と purely editorial change は、release claim に実質的な影響がない限り個別 bullet を必要としません。
+
+v0.9.0 開発候補の #415 は型付き storage_capacity を追加し、live control/capability schema を 13/9 に更新します。registry/Hub-Agent schema は 8/6 のままです。旧 schema 8 の永続化済み capability advertisement は復元時に破棄し、接続時に新 schema を要求します。Hub/Agent/signer/operator tool を同じ版へ更新し、新 capability を必要な principal/device と signer policy に明示的に許可してください。自動権限付与は行いません。

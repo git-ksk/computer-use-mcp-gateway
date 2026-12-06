@@ -139,6 +139,7 @@ const TOOL_GET_OPERATION: &str = "get_operation";
 const TOOL_CUMG_STATUS: &str = "cumg_status";
 const TOOL_READ_FILE: &str = "read_file";
 const TOOL_LIST_DIRECTORY: &str = "list_directory";
+const TOOL_STORAGE_CAPACITY: &str = "storage_capacity";
 const TOOL_WRITE_WORKSPACE_FILE: &str = "write_workspace_file";
 const TOOL_LIST_WINDOWS: &str = "list_windows";
 const TOOL_LAUNCH_APPLICATION: &str = "launch_application";
@@ -3685,6 +3686,15 @@ impl ServerHandler for V2NorthboundMcp {
                     max_bytes: args.max_bytes,
                 })
             }
+            TOOL_STORAGE_CAPACITY => {
+                if arguments.as_ref().is_some_and(|args| !args.is_empty()) {
+                    return Err(McpError::invalid_params(
+                        "storage_capacity takes no arguments",
+                        None,
+                    ));
+                }
+                Ok(DeviceCommand::StorageCapacity)
+            }
             TOOL_LIST_DIRECTORY => {
                 let args: ListDirectoryArgs = parse_arguments(arguments)?;
                 Ok(DeviceCommand::ListDirectory {
@@ -4808,6 +4818,7 @@ fn tool_capability(name: &str) -> Option<DeviceCapability> {
         }
         TOOL_READ_FILE => Some(DeviceCapability::ReadFile),
         TOOL_LIST_DIRECTORY => Some(DeviceCapability::ListDirectory),
+        TOOL_STORAGE_CAPACITY => Some(DeviceCapability::StorageCapacity),
         TOOL_WRITE_WORKSPACE_FILE => Some(DeviceCapability::WriteWorkspaceFile),
         TOOL_LIST_WINDOWS => Some(DeviceCapability::ListWindows),
         TOOL_LAUNCH_APPLICATION => Some(DeviceCapability::LaunchApplication),
@@ -5377,6 +5388,11 @@ fn all_tools() -> Vec<Tool> {
             ),
         )
         .with_annotations(ToolAnnotations::new().read_only(true)),
+        Tool::new(
+            TOOL_STORAGE_CAPACITY,
+            "Read available bytes on the Agent state and temporary filesystems. No paths or writes; null means unavailable. Current observation only, not historical execution evidence.",
+            object_schema(vec![], &[]),
+        ).with_annotations(ToolAnnotations::new().read_only(true)),
         Tool::new(
             TOOL_LIST_DIRECTORY,
             "List a deterministic bounded page from a directory under an Agent-approved filesystem root. Pass the prior next_cursor as after to continue. Pagination is stateless and assumes directory contents remain stable between calls; oversized scans fail closed.",
@@ -7445,6 +7461,41 @@ mod tests {
     }
 
     #[test]
+    fn storage_capacity_requires_exact_grant_and_has_no_path_arguments() {
+        let principal = AuthenticatedClientPrincipal::new("https://auth.example", "u1").unwrap();
+        let mut policy = ClientAuthorizationPolicy::default();
+        policy.allow_device_capability(&principal, "dev-a", DeviceCapability::ReadFile);
+        assert!(
+            policy
+                .authorize_device_capability(&principal, "dev-a", DeviceCapability::StorageCapacity)
+                .is_err()
+        );
+        policy.allow_device_capability(&principal, "dev-a", DeviceCapability::StorageCapacity);
+        assert!(
+            policy
+                .authorize_device_capability(&principal, "dev-a", DeviceCapability::StorageCapacity)
+                .is_ok()
+        );
+        assert!(
+            policy
+                .authorize_device_capability(&principal, "dev-b", DeviceCapability::StorageCapacity)
+                .is_err()
+        );
+        assert!(
+            policy
+                .authorize_device_capability(&principal, "dev-a", DeviceCapability::Shell)
+                .is_err()
+        );
+        let tool = all_tools()
+            .into_iter()
+            .find(|tool| tool.name.as_ref() == TOOL_STORAGE_CAPACITY)
+            .unwrap();
+        let schema = serde_json::to_value(&tool.input_schema).unwrap();
+        assert_eq!(schema["properties"], json!({}));
+        assert_eq!(schema["additionalProperties"], false);
+    }
+
+    #[test]
     fn exact_policy_filters_mcp_tool_discovery() {
         let principal = AuthenticatedClientPrincipal::new("https://auth.example", "u1").unwrap();
         let mut policy = ClientAuthorizationPolicy::default();
@@ -8504,6 +8555,7 @@ mod tests {
             ),
             (TOOL_READ_FILE, DeviceCapability::ReadFile),
             (TOOL_LIST_DIRECTORY, DeviceCapability::ListDirectory),
+            (TOOL_STORAGE_CAPACITY, DeviceCapability::StorageCapacity),
             (
                 TOOL_WRITE_WORKSPACE_FILE,
                 DeviceCapability::WriteWorkspaceFile,

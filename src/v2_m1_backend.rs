@@ -1603,6 +1603,9 @@ fn map_command(
         DeviceCommand::ReadFile { .. } => Err(M1BackendError::UnsupportedCommand(
             DeviceCapability::ReadFile,
         )),
+        DeviceCommand::StorageCapacity => Err(M1BackendError::UnsupportedCommand(
+            DeviceCapability::StorageCapacity,
+        )),
         DeviceCommand::ListDirectory { .. } => Err(M1BackendError::UnsupportedCommand(
             DeviceCapability::ListDirectory,
         )),
@@ -1754,6 +1757,9 @@ fn normalize_result(
         }
         DeviceCommand::ReadFile { .. } => Err(M1BackendError::UnsupportedCommand(
             DeviceCapability::ReadFile,
+        )),
+        DeviceCommand::StorageCapacity => Err(M1BackendError::UnsupportedCommand(
+            DeviceCapability::StorageCapacity,
         )),
         DeviceCommand::ListDirectory { .. } => Err(M1BackendError::UnsupportedCommand(
             DeviceCapability::ListDirectory,

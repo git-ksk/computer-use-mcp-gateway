@@ -6735,6 +6735,7 @@ mod tests {
             DeviceCapability::Screenshot,
             DeviceCapability::ReadFile,
             DeviceCapability::ListDirectory,
+            DeviceCapability::StorageCapacity,
             DeviceCapability::ListWindows,
             DeviceCapability::InspectWindow,
             DeviceCapability::VerifyUiState,
