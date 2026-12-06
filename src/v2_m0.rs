@@ -477,6 +477,62 @@ pub enum VerificationStatus {
     Unknown,
 }
 
+/// Backend-neutral verification requirements derived from the admitted
+/// command. No provider-specific interpretation of an aggregate success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UiVerificationContract {
+    predicate_count: usize,
+    stable_samples: u8,
+    include_screenshot: bool,
+}
+
+impl UiVerificationContract {
+    pub(crate) fn status(self, result: &DeviceResult) -> Option<VerificationStatus> {
+        let DeviceResult::UiStateVerification {
+            status,
+            stable,
+            samples,
+            predicates,
+            screenshot,
+        } = result
+        else {
+            return None;
+        };
+        if self.predicate_count == 0
+            || self.predicate_count > MAX_UI_PREDICATES
+            || !(1..=5).contains(&self.stable_samples)
+            || predicates.len() != self.predicate_count
+            || screenshot.is_some() != self.include_screenshot
+        {
+            return None;
+        }
+        if *status == VerificationStatus::Satisfied
+            && (!*stable
+                || *samples < u32::from(self.stable_samples)
+                || predicates
+                    .iter()
+                    .any(|predicate| predicate.status != VerificationStatus::Satisfied))
+        {
+            return Some(VerificationStatus::Unknown);
+        }
+        Some(*status)
+    }
+
+    pub(crate) fn normalize(self, result: &mut DeviceResult) -> bool {
+        let Some(normalized) = self.status(result) else {
+            return false;
+        };
+        if let DeviceResult::UiStateVerification { status, .. } = result {
+            *status = normalized;
+        }
+        true
+    }
+
+    pub(crate) fn satisfied(self, result: &DeviceResult) -> bool {
+        self.status(result) == Some(VerificationStatus::Satisfied)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiPredicateResult {
     pub status: VerificationStatus,
@@ -798,6 +854,28 @@ pub enum DeviceCommand {
 }
 
 impl DeviceCommand {
+    pub(crate) fn ui_verification_contract(&self) -> Option<UiVerificationContract> {
+        match self {
+            Self::VerifyUiState {
+                predicates,
+                stable_samples,
+                include_screenshot,
+                ..
+            }
+            | Self::VerifyUiStateContextual {
+                predicates,
+                stable_samples,
+                include_screenshot,
+                ..
+            } => Some(UiVerificationContract {
+                predicate_count: predicates.len(),
+                stable_samples: *stable_samples,
+                include_screenshot: *include_screenshot,
+            }),
+            _ => None,
+        }
+    }
+
     pub fn capability(&self) -> DeviceCapability {
         match self {
             Self::ListApplications => DeviceCapability::ListApplications,
@@ -2468,6 +2546,97 @@ mod tests {
             .enroll(&identity.public_key(), &challenge, &proof)
             .unwrap();
         (registry, identity, device_id)
+    }
+
+    #[test]
+    fn verification_contract_rejects_false_success_across_command_variants() {
+        for contextual in [false, true] {
+            let predicates = vec![UiPredicate::WindowExists { exists: true }];
+            let command = if contextual {
+                DeviceCommand::VerifyUiStateContextual {
+                    context_id: "ctx_0123456789abcdef0123456789abcdef".into(),
+                    process_id: 1,
+                    window_id: 2,
+                    predicates,
+                    timeout_ms: 500,
+                    stable_samples: 2,
+                    include_screenshot: false,
+                }
+            } else {
+                DeviceCommand::VerifyUiState {
+                    process_id: 1,
+                    window_id: 2,
+                    predicates,
+                    timeout_ms: 500,
+                    stable_samples: 2,
+                    include_screenshot: false,
+                }
+            };
+            let contract = command.ui_verification_contract().unwrap();
+            for (stable, samples, predicate_status, expected) in [
+                (
+                    true,
+                    2,
+                    VerificationStatus::Satisfied,
+                    VerificationStatus::Satisfied,
+                ),
+                (
+                    false,
+                    2,
+                    VerificationStatus::Satisfied,
+                    VerificationStatus::Unknown,
+                ),
+                (
+                    true,
+                    1,
+                    VerificationStatus::Satisfied,
+                    VerificationStatus::Unknown,
+                ),
+                (
+                    true,
+                    2,
+                    VerificationStatus::Unsatisfied,
+                    VerificationStatus::Unknown,
+                ),
+                (
+                    true,
+                    2,
+                    VerificationStatus::Unknown,
+                    VerificationStatus::Unknown,
+                ),
+            ] {
+                let mut result = DeviceResult::UiStateVerification {
+                    status: VerificationStatus::Satisfied,
+                    stable,
+                    samples,
+                    predicates: vec![UiPredicateResult {
+                        status: predicate_status,
+                        unknown_reason: None,
+                    }],
+                    screenshot: None,
+                };
+                assert_eq!(contract.status(&result), Some(expected));
+                assert_eq!(
+                    contract.satisfied(&result),
+                    expected == VerificationStatus::Satisfied
+                );
+                assert!(contract.normalize(&mut result));
+                assert!(
+                    matches!(result, DeviceResult::UiStateVerification { status, .. } if status == expected)
+                );
+                assert!(contract.normalize(&mut result)); // idempotent
+            }
+            let mut missing = DeviceResult::UiStateVerification {
+                status: VerificationStatus::Satisfied,
+                stable: true,
+                samples: 2,
+                predicates: vec![],
+                screenshot: None,
+            };
+            assert!(!contract.normalize(&mut missing));
+            assert!(!contract.satisfied(&missing));
+            assert!(!contract.satisfied(&DeviceResult::PointerClickCompleted));
+        }
     }
 
     #[test]

@@ -261,6 +261,20 @@ wire bytes): full 2,972 bytes, unchanged 883 bytes (-70.3%), one changed row
 1,127 bytes (-62.1%). These are fixture-specific, not real-desktop
 performance or whole-workflow latency acceptance evidence.
 
+### Shared UI verification contract
+
+Ordinary verification, post-action verification, and Agent-/Hub-side Handoff
+decisions use the same command-derived `UiVerificationContract`. It checks
+predicate count, required stable sample count, and screenshot presence.
+Aggregate satisfied with instability, insufficient samples or a non-satisfied
+individual predicate is normalized to unknown. A mismatched result shape is
+refused, not used to report successful Handoff verification. The common Agent
+adapter execution boundary applies the contract before evidence/reporting;
+the Hub also applies it before projection and Hub-side reporting to handle
+older result shapes. A new Hub cannot retroactively fix an old Agent's own
+Handoff decision; paired upgrade/rollback acceptance remains mandatory.
+This never undoes or replays a completed mutation.
+
 ## Scoped backend references
 
 Raw backend snapshot/element handles never become northbound action authority. `inspect_window`

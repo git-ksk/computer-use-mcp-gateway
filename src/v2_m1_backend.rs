@@ -2436,13 +2436,22 @@ fn normalize_ui_verification_result(
         }
         None
     };
-    Ok(DeviceResult::UiStateVerification {
+    let mut normalized = DeviceResult::UiStateVerification {
         status,
         stable,
         samples,
         predicates,
         screenshot,
-    })
+    };
+    if !command
+        .ui_verification_contract()
+        .is_some_and(|contract| contract.normalize(&mut normalized))
+    {
+        return Err(M1BackendError::MalformedResponse(
+            "verification result violates command contract",
+        ));
+    }
+    Ok(normalized)
 }
 
 fn parse_verification_status(value: &str) -> Result<VerificationStatus, M1BackendError> {

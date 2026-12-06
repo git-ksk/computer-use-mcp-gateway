@@ -115,6 +115,7 @@ CUMG は独自の backend-neutral GUI 操作 API、実行制御、UI 状態/差�
 であり、固有 wire/API を northbound contract にせず、既存 adapter seam を活用します。
 
 - P0: #432 の V2 latency baseline（loopback / proxy / Cloudflare Tunnel / client の計測可能な範囲）、#433 の scoped discovery + inspection、単一操作 + 操作後観測、bounded text/delta snapshot と明示 full resync、context/ref 簡素化を設計・評価します。
+- P0 共通基盤の受入を先行: #433 の通常/操作後/Handoff 検証契約、exact PID/window ref binding、context/参照の失効・操作受付・観測公開の順序を既存基盤で統一し、並行要求・異常系・旧 V2 互換を検証。機能別の二重基盤は作らず、#432 でロック/メモリ/通信・実機性能を再測定する。汎用 sequence は基盤の受入と追加効果の実測まで NO-GO。
 - P1: #433 の bounded typed sequence（各 step の認可・operation ID・永続証跡、fresh ref、明示 predicate、部分完了、失敗/曖昧/取消時停止）を GO/NO-GO 評価。#432 の実測 bottleneck 最適化、#412 の検証済み Cua pin 更新と mismatch 診断を進めます。任意 backend batch や暗黙の再試行・foreground/route 切替は認めません。
 - V1 廃止の既存 #354–#356 と #14/#15 は維持し、有用な V1 性能・安全性試験を移行/保存します。
 - #357: native click / input+verify / browser workflow の呼び出し回数・bytes・latency・成功率を同条件比較し、exact grant、context/target binding、Handoff fence、quarantine/no replay、耐久性、backend neutrality、旧 V2 client 互換、実機・CI・paired upgrade/rollback を受入条件とします。30% 改善は暫定目標であり、未測定の性能を保証しません。

@@ -26,7 +26,7 @@ use crate::v2_m0::{
     AgentProcessOutputLocator, AgentProcessOutputLocators, CAPABILITY_SCHEMA_VERSION,
     CONTROL_SCHEMA_VERSION, CapabilityAdvertisement, CapabilityClass, CommandResultEnvelope,
     DeviceCapability, DeviceCommand, DeviceErrorCode, DeviceResult, DeviceSession, GrantLedger,
-    ProcessOutputStream, VerificationStatus,
+    ProcessOutputStream, UiVerificationContract,
 };
 use crate::v2_m0_execution::{AgentExecutionGate, OperationRef};
 use crate::v2_m0_transport::{
@@ -1022,13 +1022,7 @@ impl AgentService {
                                 }
                             };
                             if let Some(verification) = expected.handoff_verification.as_ref() {
-                                let satisfied = matches!(
-                                    device_result,
-                                    DeviceResult::UiStateVerification {
-                                        status: VerificationStatus::Satisfied,
-                                        ..
-                                    }
-                                );
+                                let satisfied = verification.contract.is_some_and(|contract| contract.satisfied(&device_result));
                                 let reported = match self.handoff.as_ref() {
                                     Some(coordinator) => coordinator
                                         .report_verification_local(
@@ -1503,7 +1497,7 @@ impl AgentService {
                                             Ok(crate::v2_operator_handoff::AgentAuthorityDecision::Verification(token))
                                                 if is_exact_verification_candidate(&remote.command.command) =>
                                             {
-                                                Some(PendingHandoffVerification { authority, token })
+                                                Some(PendingHandoffVerification { authority, token, contract: remote.command.command.ui_verification_contract() })
                                             }
                                             Ok(crate::v2_operator_handoff::AgentAuthorityDecision::Deny)
                                             | Ok(crate::v2_operator_handoff::AgentAuthorityDecision::Verification(_)) => {
@@ -2296,6 +2290,7 @@ struct ActiveOperation {
 struct PendingHandoffVerification {
     authority: crate::v2_m0_transport::RemoteHandoffAuthority,
     token: VerificationToken,
+    contract: Option<UiVerificationContract>,
 }
 
 enum ActiveCancellation {
@@ -3200,7 +3195,16 @@ async fn execute_computer_use_operation(
             }
         }
         _ => match computer_use.execute(&command, cancellation).await {
-            Ok(BackendExecutionOutcome::Completed(result)) => {
+            Ok(BackendExecutionOutcome::Completed(mut result)) => {
+                if let Some(contract) = command.ui_verification_contract()
+                    && !contract.normalize(&mut result)
+                {
+                    return AgentOperationOutcome::Result(Err(AgentOperationError::Backend(
+                        M1BackendError::MalformedResponse(
+                            "verification result violates command contract",
+                        ),
+                    )));
+                }
                 AgentOperationOutcome::Result(Ok(result))
             }
             Ok(BackendExecutionOutcome::CancellationPropagatedIndeterminate) => {

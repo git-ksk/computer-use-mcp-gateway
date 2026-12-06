@@ -192,6 +192,18 @@ Context close/expiry/generation/revision失効/scope expansionで削除。
 模擬12要素のJSON本文実測：完全2,972 bytes、変更なし883 bytes（70.3%減）、
 1要素変更1,127 bytes（62.1%減）。HTTP/TLS通信量や実機全体遅延の実測ではない。
 
+## 共通UI検証契約
+
+通常の `verify_ui_state`・`post_verify`・Agent/Hub側Handoffの判定は、
+要求から導出する同じ `UiVerificationContract` を参照する。要求したpredicate数・
+サンプル下限・スクリーンショット有無を照合する。aggregate satisfiedでも、
+stableでない、サンプル不足、個別predicateがsatisfiedでない場合はunknownに正規化する。
+不正な結果形状は拒否し、Handoffの成功報告には使用しない。
+Agentのadapter共通実行経路で証跡とHandoff報告より前に判定し、Hubも旧Agentからの
+結果を公開・Hub側報告より前に同じ契約で検証する。旧Agent自身のHandoff判定を
+新Hubから修正することはできないため、paired upgrade/rollback受入を維持する。
+操作済みのmutationを取り消したり、再実行したりする仕組みではない。
+
 ## Backend-neutral UI と coordinate model
 
 `InspectWindow` は AX/UIA/AT-SPI tree をそのまま転送しません。adapter は backend field を `UiRect`、`WindowInfo`、`UiElement`、semantic `UiRole` など bounded CUMG data に縮約します。unknown provider-specific role は backend vocabulary を外に漏らさず `other` に normalize します。

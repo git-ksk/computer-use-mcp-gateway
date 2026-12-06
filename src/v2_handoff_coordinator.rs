@@ -9,7 +9,7 @@
 //! Terminal/PTY #48 can add a new Agent-local surface without duplicating authority semantics.
 
 use crate::{
-    v2_m0::{DeviceCommand, DeviceResult, VerificationStatus},
+    v2_m0::{DeviceCommand, DeviceResult, UiVerificationContract},
     v2_m0_transport::{
         RemoteHandoffAdmissionDecision, RemoteHandoffAuthority, RemoteHandoffErrorCode,
         RemoteHandoffExactWindow, RemoteHandoffOperatorCommand, RemoteHandoffRequestKind,
@@ -815,17 +815,12 @@ impl HandoffCoordinator {
         &self,
         admission: HandoffAdmission,
         result: &DeviceResult,
+        contract: Option<UiVerificationContract>,
     ) -> Result<(), HandoffCoordinatorError> {
         let Some(token) = admission.verification else {
             return Ok(());
         };
-        let satisfied = matches!(
-            result,
-            DeviceResult::UiStateVerification {
-                status: VerificationStatus::Satisfied,
-                ..
-            }
-        );
+        let satisfied = contract.is_some_and(|contract| contract.satisfied(result));
         self.backend
             .report_verification(VerificationReport {
                 authority: admission.binding.legacy_request(),
@@ -929,7 +924,7 @@ mod tests {
             context_id: "ctx_0123456789abcdef0123456789abcdef".into(),
             process_id: 12,
             window_id: 34,
-            predicates: Vec::new(),
+            predicates: vec![crate::v2_m0::UiPredicate::WindowExists { exists: true }],
             timeout_ms: 500,
             stable_samples: 2,
             include_screenshot: false,
@@ -1223,19 +1218,46 @@ mod tests {
             .unwrap()
             .unwrap();
         let result = DeviceResult::UiStateVerification {
-            status: VerificationStatus::Satisfied,
+            status: crate::v2_m0::VerificationStatus::Satisfied,
             stable: true,
             samples: 2,
-            predicates: Vec::new(),
+            predicates: vec![crate::v2_m0::UiPredicateResult {
+                status: crate::v2_m0::VerificationStatus::Satisfied,
+                unknown_reason: None,
+            }],
             screenshot: None,
         };
         coordinator
-            .report_verification(admission, &result)
+            .report_verification(
+                admission,
+                &result,
+                verification_command().ui_verification_contract(),
+            )
+            .await
+            .unwrap();
+        // An aggregate satisfied result with insufficient sampling must not
+        // clear Human authority, even if supplied by an older Agent.
+        let admission = coordinator
+            .admit_agent(&principal(), "device-1", 7, 9, &verification_command())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut insufficient = result;
+        if let DeviceResult::UiStateVerification { samples, .. } = &mut insufficient {
+            *samples = 1;
+        }
+        coordinator
+            .report_verification(
+                admission,
+                &insufficient,
+                verification_command().ui_verification_contract(),
+            )
             .await
             .unwrap();
         let reports = backend.reports.lock().unwrap();
-        assert_eq!(reports.len(), 1);
+        assert_eq!(reports.len(), 2);
         assert!(reports[0].satisfied);
+        assert!(!reports[1].satisfied);
         assert_eq!(reports[0].token.epoch, 2);
         assert_eq!(
             reports[0]

@@ -3267,6 +3267,7 @@ impl V2NorthboundMcp {
             recovery_target,
             semantic_constraint,
         } = authorized;
+        let verification_contract = command.ui_verification_contract();
         let handoff = self
             .handoff_admission(principal, &command, interaction_binding)
             .await?;
@@ -3343,7 +3344,7 @@ impl V2NorthboundMcp {
         }
         .map_err(hub_error_to_mcp)?;
         let mut wait = Box::pin(pending.wait());
-        let result = tokio::select! {
+        let mut result = tokio::select! {
             result = &mut wait => result.map(|result| result.result).map_err(hub_error_to_mcp),
             _ = context.ct.cancelled() => {
                 let cancellation = self.hub.cancel_as(owner, operation_id).await;
@@ -3359,6 +3360,18 @@ impl V2NorthboundMcp {
             }
         }?;
 
+        // A mixed-version Agent may return an older aggregate-only status.
+        // Apply the same contract before Hub-side reporting or public projection.
+        if let Some(contract) = verification_contract
+            && !matches!(result, DeviceResult::Error { .. })
+            && !contract.normalize(&mut result)
+        {
+            return Err(McpError::internal_error(
+                "Verification result violates command contract",
+                None,
+            ));
+        }
+
         if let Some(admission) = handoff
             && admission.verification.is_some()
             && !admission.verification_local_to_agent
@@ -3366,7 +3379,7 @@ impl V2NorthboundMcp {
             self.handoff_coordinator
                 .as_ref()
                 .ok_or_else(|| McpError::internal_error("Handoff coordinator disappeared", None))?
-                .report_verification(admission, &result)
+                .report_verification(admission, &result, verification_contract)
                 .await
                 .map_err(|_| {
                     McpError::invalid_request(
@@ -6898,42 +6911,28 @@ fn validate_ui_verification_bounds(
 
 fn post_verification_result(command: &DeviceCommand, result: DeviceResult) -> (bool, Value) {
     use crate::v2_m0::VerificationStatus;
+    let normalized = command
+        .ui_verification_contract()
+        .and_then(|contract| contract.status(&result));
     if let (
-        DeviceCommand::VerifyUiStateContextual {
-            predicates: expected,
-            stable_samples,
-            ..
-        },
+        Some(status),
         DeviceResult::UiStateVerification {
-            status,
             stable,
             samples,
             predicates,
             screenshot: None,
+            ..
         },
-    ) = (command, result)
-        && predicates.len() == expected.len()
+    ) = (normalized, result)
     {
-        let verified = status == VerificationStatus::Satisfied
-            && stable
-            && samples >= u32::from(*stable_samples)
-            && predicates
-                .iter()
-                .all(|predicate| predicate.status == VerificationStatus::Satisfied);
-        // A contradictory provider success is never reported as satisfied.
-        let status = if status == VerificationStatus::Satisfied && !verified {
-            VerificationStatus::Unknown
-        } else {
-            status
-        };
         return (
-            verified,
+            status == VerificationStatus::Satisfied,
             json!({"status": status, "stable": stable, "samples": samples, "predicates": predicates}),
         );
     }
     (
         false,
-        json!({"status": "unavailable", "error": {"code": "verification_result_mismatch", "retry_safe": false}}),
+        json!({"status":"unavailable","error":{"code":"verification_result_mismatch","retry_safe":false}}),
     )
 }
 
