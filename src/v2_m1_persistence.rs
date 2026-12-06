@@ -1439,6 +1439,21 @@ mod tests {
             device_generation: 7,
             operation_id: "op-physical-shell-proof".into(),
         };
+        // Exercise a realistically larger replay ledger rather than a tiny
+        // checkpoint that APFS may still admit using metadata headroom.
+        if std::env::var_os("CUMG_TEST_LARGE_REPLAY_LEDGER").is_some() {
+            for i in 0..10_000 {
+                let id = format!("op_{i:032x}");
+                execution
+                    .begin(OperationRef {
+                        device_id: operation.device_id.clone(),
+                        device_generation: operation.device_generation,
+                        operation_id: id.clone(),
+                    })
+                    .unwrap();
+                execution.finish(&id).unwrap();
+            }
+        }
         execution.begin(operation.clone()).unwrap();
         store
             .save(
@@ -1526,11 +1541,22 @@ mod tests {
                 retries += 1;
                 store.save(&terminal)
             });
-            assert!(
-                matches!(failed, Err(PersistenceError::Io(error)) if error.kind() == std::io::ErrorKind::StorageFull)
-            );
             assert_eq!(retries, 1);
-            assert_eq!(store.latest_sequence().unwrap(), sequence);
+            match failed {
+                Err(PersistenceError::Io(error))
+                    if error.kind() == std::io::ErrorKind::StorageFull =>
+                {
+                    assert_eq!(store.latest_sequence().unwrap(), sequence);
+                    eprintln!("physical_depleted_reserve_checkpoint_enospc=true");
+                }
+                Ok(_) if std::env::var_os("CUMG_TEST_LARGE_REPLAY_LEDGER").is_some() => {
+                    // APFS can reclaim space when the preceding commit prunes
+                    // a checkpoint. A direct durable success is not a retry.
+                    assert_eq!(store.latest_sequence().unwrap(), sequence.map(|n| n + 1));
+                    eprintln!("physical_depleted_reserve_checkpoint_enospc=false");
+                }
+                other => panic!("unexpected depleted reserve result: {other:?}"),
+            }
         }
         drop(filler);
         fs::remove_file(mount.join("cumg-test-filler")).unwrap();

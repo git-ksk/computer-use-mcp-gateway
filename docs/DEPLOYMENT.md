@@ -764,8 +764,13 @@ Physical fault acceptance uses a fresh disposable <=512 MiB mounted volume,
 never the host filesystem. On HFS+, real zero-free-byte exhaustion,
 terminal checkpoint retry, reserve depletion, and a dropped signed Shell
 result followed by Agent restart and real Hub reconciliation are tested.
-On APFS the filler reaches ENOSPC but a small checkpoint may still fit;
-direct success is distinct from a proven reserve retry. Complete remote
+On APFS the filler reaches ENOSPC but a small checkpoint may still fit.
+The strict larger-ledger test (10,000 prior replay IDs, with
+`CUMG_TEST_LARGE_REPLAY_LEDGER=1` and
+`CUMG_TEST_REQUIRE_RESERVE_RELEASE=1`) demonstrates actual checkpoint ENOSPC,
+one reserve-backed retry and restored exact proof/replay denial on the
+disposable APFS image. A later direct save may still succeed after depletion;
+it is not a retry. HFS+ demonstrates the depleted-reserve failure path. Complete remote
 observation under ENOSPC and arbitrary filesystem metadata exhaustion are
 not guaranteed. Preserve quarantine when proof cannot be persisted.
 

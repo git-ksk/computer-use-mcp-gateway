@@ -251,3 +251,8 @@ local observation です。temp は診断プロセス自身の環境を参照し
 offline status は unknown です。起動時は `v2_audit_key_load` を記録し、
 鍵・fingerprint・鍵世代・path は出力しません。ファイル内容と live key の
 同一性を証明する機能ではありません。
+
+隔離 APFS image 上の大型 replay ledger (既存 ID 10,000 件) を使う
+厳格試験では、実 checkpoint ENOSPC、予備領域解放後の一度の保存再試行、
+再起動時の exact proof / replay deny 復元を確認しました。予備領域消費後の
+直接保存成功は再試行として数えず、消費後の ENOSPC 拒否は HFS+ で確認します。

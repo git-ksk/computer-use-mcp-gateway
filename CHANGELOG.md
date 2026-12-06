@@ -15,9 +15,12 @@ Not a release or an installed-runtime acceptance claim.
 
 Release gate #422 remains open: signed installed Mac upgrade/rollback, final
 cross-platform CI, physical acceptance and reviewed design/safety disposition
-are required. APFS physical pressure test demonstrated direct successful
-checkpoint publication, not an actual reserve retry; HFS+ zero-free-byte
-reserve retry, result loss, restart and reconciliation were demonstrated.
+are required. Physical APFS pressure with a larger replay ledger demonstrated
+actual pre-publication ENOSPC, a single reserve-backed checkpoint retry and
+exact proof/replay-barrier restoration. HFS+ zero-free-byte reserve retry,
+reserve depletion, result loss, restart and reconciliation were demonstrated.
+APFS may still admit a direct save after reserve depletion; no retry is
+allowed without another allocated reserve.
 
 ## v0.8.0 — 2026-09-25
 
