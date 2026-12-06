@@ -30,8 +30,8 @@ use crate::{
     v2_ephemeral_data_refs::DEFAULT_MAX_AGENT_EPHEMERAL_READ_BYTES,
     v2_execution_safety::{
         ExecutionEvidence, MAX_RECOVERY_TARGET_TEXT_BYTES, OperationAdmissionMetadata,
-        OperationAuditMetadata, OperationEvidenceEnvelope, OperationOwner, OperationRecoveryTarget,
-        OperationRequestFingerprint, RecoverableOperationResult,
+        OperationAuditMetadata, OperationEvidenceEnvelope, OperationOwner, OperationPurposeV1,
+        OperationRecoveryTarget, OperationRequestFingerprint, RecoverableOperationResult,
         SemanticConstraintAdmissionEvidence, fingerprint_pointer_click_request,
         fingerprint_process_request, fingerprint_shell_request, recovery_target_for_command,
         text_input_evidence_envelope,
@@ -5687,6 +5687,11 @@ fn all_tools() -> Vec<Tool> {
         if capability.is_some_and(capability_accepts_audit) {
             let schema = Arc::make_mut(&mut tool.input_schema);
             if let Some(Value::Object(properties)) = schema.get_mut("properties") {
+                properties.insert("operation_purpose".into(), json!({
+                    "type": "string",
+                    "enum": OperationPurposeV1::VALUES,
+                    "description": "Optional v1 caller intent, not proof of execution, read-only status, or recovery authority. Never include command text or secrets."
+                }));
                 properties.insert("workflow_id".into(), audit_correlation_id_schema());
                 properties.insert("workflow_step_id".into(), audit_correlation_id_schema());
                 properties.insert(
@@ -6998,6 +7003,13 @@ fn extract_audit_metadata(
         return Ok(OperationAuditMetadata::empty());
     };
     let mut audit = OperationAuditMetadata::empty();
+    if let Some(value) = arguments.remove("operation_purpose") {
+        let purpose: OperationPurposeV1 = serde_json::from_value(value)
+            .map_err(|_| McpError::invalid_params("Invalid operation purpose", None))?;
+        if purpose != OperationPurposeV1::Unspecified {
+            audit.operation_purpose = Some(purpose);
+        }
+    }
     audit.workflow_id = take_audit_string(arguments, "workflow_id")?;
     audit.workflow_step_id = take_audit_string(arguments, "workflow_step_id")?;
     audit.client_correlation_id = take_audit_string(arguments, "client_correlation_id")?;
@@ -8777,6 +8789,8 @@ mod tests {
                 schema.contains("client_correlation_id"),
                 "missing client_correlation_id on {name}"
             );
+            assert!(schema.contains("operation_purpose"));
+            assert!(schema.contains("disk_capacity_check"));
             assert!(schema.contains("^[A-Za-z0-9_.:-]+$"));
         }
         for name in [
@@ -8794,6 +8808,7 @@ mod tests {
                 !schema.contains("workflow_id"),
                 "audit label leaked onto {name}"
             );
+            assert!(!schema.contains("operation_purpose"));
         }
     }
 
@@ -8805,6 +8820,7 @@ mod tests {
                 "workflow_id": "wf_release_42",
                 "workflow_step_id": "step_verify",
                 "client_correlation_id": "corr_7",
+                "operation_purpose": "test_execution",
                 "command": "echo bounded",
                 "cwd": "/tmp",
                 "env": {},
@@ -8818,6 +8834,24 @@ mod tests {
         assert_eq!(audit.workflow_id.as_deref(), Some("wf_release_42"));
         assert_eq!(audit.workflow_step_id.as_deref(), Some("step_verify"));
         assert_eq!(audit.client_correlation_id.as_deref(), Some("corr_7"));
+        assert_eq!(
+            audit.operation_purpose,
+            Some(OperationPurposeV1::TestExecution)
+        );
+        for value in [
+            json!("raw-secret-value"),
+            json!(null),
+            json!(123),
+            json!("ディスク"),
+        ] {
+            let mut invalid = Some(
+                json!({"operation_purpose": value})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            );
+            assert!(extract_audit_metadata(&mut invalid).is_err());
+        }
         let parsed: ShellArgs = parse_arguments(arguments).unwrap();
         assert_eq!(parsed.command, "echo bounded");
 

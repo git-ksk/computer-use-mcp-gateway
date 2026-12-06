@@ -6,11 +6,12 @@
 use crate::v2_execution_safety::{
     AuthoritativeOperationController, AutoResolutionRecord, EXECUTION_SAFETY_SCHEMA_VERSION,
     ExecutionEvidence, ExecutionReceipt, OperationEvidenceEnvelope, OperationOwner,
-    OperationRecoveryTarget, ReconciliationStatus, RequestFingerprintComparison, ResolutionRecord,
-    RetirementAuthority, RetirementCapacity, RetirementDisposition, RetirementPolicy,
-    RetirementRecord, TextInputTargetEvidence, compare_request_fingerprint,
-    current_state_acceptance_policy_for_capability, fingerprint_process_request,
-    fingerprint_shell_request, fingerprint_text_input_candidate, retirement_policy_for_capability,
+    OperationPurposeV1, OperationRecoveryTarget, ReconciliationStatus,
+    RequestFingerprintComparison, ResolutionRecord, RetirementAuthority, RetirementCapacity,
+    RetirementDisposition, RetirementPolicy, RetirementRecord, TextInputTargetEvidence,
+    compare_request_fingerprint, current_state_acceptance_policy_for_capability,
+    fingerprint_process_request, fingerprint_shell_request, fingerprint_text_input_candidate,
+    retirement_policy_for_capability,
 };
 use crate::v2_m0::{
     CapabilityClass, DeviceCapability, DeviceRegistrySnapshot, ProcessEnvVar, ProcessRequest,
@@ -88,6 +89,7 @@ pub struct QuarantineInspection {
     pub workflow_id: Option<String>,
     pub workflow_step_id: Option<String>,
     pub client_correlation_id: Option<String>,
+    pub operation_purpose: OperationPurposeV1,
     pub request_fingerprint_present: bool,
     pub evidence_envelope: Option<OperationEvidenceInspection>,
     /// Private-checkpoint recovery metadata. Intentionally excluded from the
@@ -435,6 +437,7 @@ pub fn inspect_quarantines_read_only(
                 workflow_id: inspection.audit.workflow_id,
                 workflow_step_id: inspection.audit.workflow_step_id,
                 client_correlation_id: inspection.audit.client_correlation_id,
+                operation_purpose: inspection.audit.operation_purpose.unwrap_or_default(),
                 request_fingerprint_present,
                 evidence_envelope,
                 recovery_target: inspection.recovery_target,
@@ -1336,6 +1339,7 @@ fn strip_audit_and_operation_id(mut value: Value) -> Result<Value, MaintenanceEr
         "workflow_id",
         "workflow_step_id",
         "client_correlation_id",
+        "operation_purpose",
     ] {
         object.remove(key);
     }
@@ -2193,6 +2197,7 @@ mod tests {
                 DeviceCapability::Shell,
                 OperationAdmissionMetadata {
                     audit: OperationAuditMetadata {
+                        operation_purpose: Some(OperationPurposeV1::BuildValidation),
                         workflow_id: Some("wf_release_42".into()),
                         workflow_step_id: Some("step_package".into()),
                         client_correlation_id: Some("client_corr_7".into()),
@@ -2768,6 +2773,10 @@ mod tests {
         assert_eq!(inspection.capability, "shell");
         assert_eq!(inspection.semantic_operation_class, "shell");
         assert_eq!(inspection.effect_class, "effectful");
+        assert_eq!(
+            inspection.operation_purpose,
+            OperationPurposeV1::Unspecified
+        );
         assert_eq!(inspection.workflow_id, None);
         assert_eq!(inspection.workflow_step_id, None);
         assert_eq!(inspection.client_correlation_id, None);
@@ -2897,6 +2906,10 @@ mod tests {
         let report = inspect_quarantines_read_only(&dir, Some(&device_id)).unwrap();
         let inspection = &report.quarantines[0];
         assert_eq!(inspection.blocking_operation_id, operation_id);
+        assert_eq!(
+            inspection.operation_purpose,
+            OperationPurposeV1::BuildValidation
+        );
         assert_eq!(inspection.workflow_id.as_deref(), Some("wf_release_42"));
         assert_eq!(inspection.workflow_step_id.as_deref(), Some("step_package"));
         assert_eq!(
@@ -2924,6 +2937,7 @@ mod tests {
             "workflow_id": "wf_release_42",
             "workflow_step_id": "step_package",
             "client_correlation_id": "client_corr_7",
+            "operation_purpose": "other",
             "command": "printf raw-command-must-not-escape",
             "cwd": "/private/raw-cwd-must-not-escape",
             "env": {"RAW_SECRET": "raw-env-must-not-escape"},

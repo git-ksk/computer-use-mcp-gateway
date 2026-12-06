@@ -1890,6 +1890,7 @@ mod tests {
             workflow_id: None,
             workflow_step_id: None,
             client_correlation_id: None,
+            operation_purpose: crate::v2_execution_safety::OperationPurposeV1::Unspecified,
             request_fingerprint_present: false,
             evidence_envelope: None,
             recovery_target: None,
