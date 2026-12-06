@@ -272,8 +272,8 @@ Click, type_text, keyboard_input and set_ui_value all resolve native
 element refs against that target before provider dispatch. Generic unbound
 mint/resolve/consume cannot grant native UI authority. Desktop scope
 expansion retires all native refs, not only the last compact baseline.
-Browser carrier refs and browser document lifecycle retain their existing
-constraints. The original public identity is retained until the final inbox check;
+Browser carrier refs and browser document lifecycle retain their specialized
+constraints within the same contextual inbox boundary. The original public identity is retained until the final inbox check;
 a token resolved earlier is not sufficient authority if the ref has
 subsequently been retired.
 
@@ -306,9 +306,11 @@ This is an inbox linearization boundary, not a transaction over physical
 UI state. Already accepted commands still follow the existing Hub
 execution and recovery semantics; close is not cancellation. Remaining
 acceptance work includes ordering of backend-session cleanup versus
-already queued commands, browser-document and staged-transfer ref
-revalidation, cross-context/provider changes, deterministic full-path
-concurrency and phase-boundary Handoff tests. Do not infer these are
+already queued commands, cross-context/native/browser/provider state
+changes, deterministic full-path concurrency and phase-boundary Handoff
+tests. Browser commands now re-resolve the same authorized request at this
+boundary and retire affected tab refs/consume upload refs at acceptance;
+real-browser and transfer regression remain required. Do not infer these are
 resolved by native ref checks alone.
 
 ### Shared UI verification contract

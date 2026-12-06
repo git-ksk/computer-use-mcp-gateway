@@ -95,11 +95,26 @@ The normalized observation may contain:
 - an opaque continuation capability;
 - optional bounded exact-tab screenshot and viewport CSS dimensions.
 
-A fresh snapshot invalidates older snapshot/action/content/continuation refs for that tab. A
-page-owned dialog ref is independent of semantic snapshot pagination and survives a mere snapshot
-refresh; navigation, a fresh dialog inspection, successful dialog resolution, or context fencing
-invalidates it. Unknown, stale, cross-context, wrong-generation, wrong-revision, wrong-tab, and
-wrong-kind refs fail closed. A content ref is not automatically an action ref.
+All browser commands use the same contextual Hub inbox boundary as native GUI commands.
+The original typed request is resolved twice through one resolver: before exact authorization,
+and immediately before enqueue under the existing interaction guard. The resolved command
+must equal the authorized command. A request rejected before inbox insertion does not consume
+continuations or staged upload refs. After insertion, one-shot refs are retired even when
+later durable admission or provider execution fails; never blindly replay.
+
+A new inspection retires earlier snapshot/action/content/continuation refs for that tab at
+inbox acceptance. A page-owned dialog ref remains independent of mere document inspection;
+dialog inspection retires earlier dialog refs without retiring page refs. Mutations retire both
+page and dialog refs on the selected tab, including same-context aliases of its backend identity.
+Other tabs remain independently usable. Only the latest accepted operation on that tab can
+publish a snapshot or dialog observation. Late completed mutations report their completion
+without retiring newer refs. A prepare or bind currently retires all prior browser bindings in
+its context at acceptance; callers needing independent simultaneous native windows should use
+separate contexts. One bind can still expose multiple tabs. This is a deliberate stricter
+reference-lifetime rule, not a wire-format change, and needs old-client/real-browser acceptance.
+A bind result must match the requested exact PID/window and have unique backend tab IDs.
+Unknown, stale, cross-context, wrong-generation, wrong-revision, wrong-tab, and wrong-kind
+refs fail closed. A content ref is not automatically an action ref.
 
 Page text, labels, URLs, attributes, and dialog text are untrusted application content. They cannot
 grant approval, change policy, expand scope, select a capability, or override the caller's request.
@@ -179,10 +194,11 @@ permission UI, authentication sheets, native file pickers, save panels, browser 
 native dialogs remain on the native window semantic path.
 
 Accept/dismiss require the current dialog ref. Prompt text is accepted only with an explicit accept
-action and remains bounded. Successful resolution consumes the ref. A fresh dialog inspection
-replaces the prior dialog ref; navigation invalidates it. Delivery posture is explicit. A backend
-refusal for background dialog resolution leaves the current ref available for an explicit caller
-decision but is not permission for an automatic foreground retry.
+action and remains bounded. Inbox acceptance retires the ref even if the backend subsequently
+refuses resolution. A fresh dialog inspection replaces the prior dialog ref; navigation or
+another tab mutation invalidates it. Delivery posture is explicit. A refused background resolution
+requires fresh dialog inspection before another explicit decision; it is not permission for an
+automatic foreground retry.
 
 ## Upload boundary
 
@@ -200,7 +216,10 @@ BrowserUploadFile {
 ```
 
 There is no arbitrary local path field. CUMG resolves each file ref only after principal/device
-policy authorization and scoped-ref validation. The upload set is bounded to 32 unique files. The
+policy authorization and scoped-ref validation. The upload set is bounded to 32 unique files.
+The final resolver rechecks the exact element and all file handles, then consumes the file refs
+only at successful inbox insertion, not during preliminary resolution. No post-insertion
+failure resurrects consumed upload authority. The
 backend may apply stricter regular-file, symlink, directory, or platform checks and its refusal remains
 authoritative.
 

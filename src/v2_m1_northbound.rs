@@ -1172,6 +1172,7 @@ struct NorthboundInteractionState {
     delta_key: ring::hmac::Key,
     // Metadata follows the existing context lifecycle.
     native_observations: std::collections::HashMap<InteractionContextId, String>,
+    browser_bindings: std::collections::HashMap<InteractionContextId, String>,
     expanding_scope: HashSet<InteractionContextId>,
 }
 
@@ -1187,6 +1188,7 @@ impl NorthboundInteractionState {
             delta_baselines: std::collections::HashMap::new(),
             delta_key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &rand::random::<[u8; 32]>()),
             native_observations: std::collections::HashMap::new(),
+            browser_bindings: std::collections::HashMap::new(),
             expanding_scope: HashSet::new(),
         }
     }
@@ -1290,9 +1292,83 @@ impl NorthboundInteractionState {
         Ok(())
     }
 
+    fn record_browser_inbox(&mut self, prepared: PreparedBrowserCall, operation_id: &str) {
+        // Called only after the same guarded resolver and successful enqueue.
+        self.refs.discard_resolved_refs(&prepared.upload_refs);
+        match (&prepared.public_target_ref, &prepared.public_tab_ref) {
+            (Some(target), Some(tab)) => {
+                use crate::v2_browser_refs::BrowserTabInboxKind;
+                let kind = match prepared.command {
+                    BrowserBackendCommand::Inspect { .. } => {
+                        BrowserTabInboxKind::DocumentObservation
+                    }
+                    BrowserBackendCommand::Dialog {
+                        action: BrowserDialogAction::Inspect,
+                        ..
+                    } => BrowserTabInboxKind::DialogObservation,
+                    _ => BrowserTabInboxKind::Mutation,
+                };
+                self.browser_refs
+                    .record_tab_inbox(&prepared.binding, target, tab, operation_id, kind)
+                    .expect("checked browser tab remains present under interaction guard");
+            }
+            (None, None) => {
+                self.browser_refs
+                    .invalidate_context(prepared.binding.id.as_str());
+                self.browser_bindings
+                    .insert(prepared.binding.id, operation_id.to_owned());
+            }
+            _ => unreachable!("browser resolver returns complete target/tab pair"),
+        }
+    }
+
+    fn require_browser_publication(
+        &self,
+        prepared: &PreparedBrowserCall,
+        result: &DeviceResult,
+        operation_id: &str,
+    ) -> Result<(), McpError> {
+        match result {
+            DeviceResult::Browser {
+                result: BrowserBackendResult::Bound { .. },
+            } => {
+                if self
+                    .browser_bindings
+                    .get(&prepared.binding.id)
+                    .map(String::as_str)
+                    != Some(operation_id)
+                {
+                    return Err(browser_ref_error_to_mcp(BrowserRefError::UnknownRef));
+                }
+            }
+            DeviceResult::Browser {
+                result:
+                    BrowserBackendResult::Snapshot { .. } | BrowserBackendResult::DialogObserved { .. },
+            } => {
+                self.browser_refs
+                    .require_latest_tab_inbox(
+                        &prepared.binding,
+                        prepared
+                            .public_target_ref
+                            .as_deref()
+                            .ok_or_else(browser_public_ref_internal_error)?,
+                        prepared
+                            .public_tab_ref
+                            .as_deref()
+                            .ok_or_else(browser_public_ref_internal_error)?,
+                        operation_id,
+                    )
+                    .map_err(browser_ref_error_to_mcp)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn forget_context_metadata(&mut self, id: &InteractionContextId) {
         self.delta_baselines.remove(id);
         self.native_observations.remove(id);
+        self.browser_bindings.remove(id);
         self.expanding_scope.remove(id);
     }
 
@@ -1339,7 +1415,12 @@ struct PreparedBrowserCall {
     command: BrowserBackendCommand,
     public_target_ref: Option<String>,
     public_tab_ref: Option<String>,
-    public_dialog_ref: Option<String>,
+    upload_refs: Vec<String>,
+}
+
+struct BrowserInboxProof {
+    tool_name: String,
+    arguments: Option<JsonObject>,
 }
 
 struct NorthboundOperationCall {
@@ -1365,6 +1446,7 @@ struct PreparedContextualCommand {
 struct AuthorizedSemanticCommand {
     command: DeviceCommand,
     native_ref: Option<NativeRefProof>,
+    browser_proof: Option<BrowserInboxProof>,
     recovery_target: Option<OperationRecoveryTarget>,
     semantic_constraint: Option<SemanticConstraintAdmissionEvidence>,
 }
@@ -1544,6 +1626,7 @@ impl V2NorthboundMcp {
         Ok(AuthorizedSemanticCommand {
             command,
             native_ref: None,
+            browser_proof: None,
             recovery_target,
             semantic_constraint,
         })
@@ -2063,13 +2146,37 @@ impl V2NorthboundMcp {
         tool_name: &str,
         arguments: Option<JsonObject>,
     ) -> Result<PreparedBrowserCall, McpError> {
+        let context_id = arguments
+            .as_ref()
+            .and_then(|args| args.get("context_id"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpError::invalid_params("Missing browser context_id", None))?;
+        let binding = self
+            .validate_browser_interaction_context(principal, context_id)
+            .await?;
+        let state = self.interactions.lock().await;
+        Self::resolve_browser_call(&state, binding, tool_name, arguments)
+    }
+
+    fn resolve_browser_call(
+        state: &NorthboundInteractionState,
+        binding: InteractionContextBinding,
+        tool_name: &str,
+        arguments: Option<JsonObject>,
+    ) -> Result<PreparedBrowserCall, McpError> {
+        if binding.scope != InteractionScope::WindowScoped
+            || arguments
+                .as_ref()
+                .and_then(|args| args.get("context_id"))
+                .and_then(Value::as_str)
+                != Some(binding.id.as_str())
+        {
+            return Err(stale_context_error());
+        }
         match tool_name {
             TOOL_BROWSER_PREPARE => {
                 let request: BrowserPrepareRequest = parse_arguments(arguments)?;
                 request.validate().map_err(browser_contract_error_to_mcp)?;
-                let binding = self
-                    .validate_browser_interaction_context(principal, &request.context_id)
-                    .await?;
                 Ok(PreparedBrowserCall {
                     binding,
                     command: BrowserBackendCommand::Prepare {
@@ -2082,15 +2189,12 @@ impl V2NorthboundMcp {
                     },
                     public_target_ref: None,
                     public_tab_ref: None,
-                    public_dialog_ref: None,
+                    upload_refs: Vec::new(),
                 })
             }
             TOOL_BROWSER_BIND => {
                 let request: BrowserBindRequest = parse_arguments(arguments)?;
                 request.validate().map_err(browser_contract_error_to_mcp)?;
-                let binding = self
-                    .validate_browser_interaction_context(principal, &request.context_id)
-                    .await?;
                 Ok(PreparedBrowserCall {
                     binding,
                     command: BrowserBackendCommand::Bind {
@@ -2100,17 +2204,13 @@ impl V2NorthboundMcp {
                     },
                     public_target_ref: None,
                     public_tab_ref: None,
-                    public_dialog_ref: None,
+                    upload_refs: Vec::new(),
                 })
             }
             TOOL_BROWSER_INSPECT => {
                 let request: BrowserInspectRequest = parse_arguments(arguments)?;
                 request.validate().map_err(browser_contract_error_to_mcp)?;
-                let binding = self
-                    .validate_browser_interaction_context(principal, &request.context_id)
-                    .await?;
                 let (resolved, backend_scope_ref, backend_continuation) = {
-                    let mut state = self.interactions.lock().await;
                     let resolved = state
                         .browser_refs
                         .resolve_target_tab(&binding, &request.target_ref, &request.tab_ref)
@@ -2137,7 +2237,7 @@ impl V2NorthboundMcp {
                         .map(|continuation_ref| {
                             state
                                 .browser_refs
-                                .consume_continuation(
+                                .resolve_continuation(
                                     &binding,
                                     &request.target_ref,
                                     &request.tab_ref,
@@ -2161,19 +2261,13 @@ impl V2NorthboundMcp {
                     },
                     public_target_ref: Some(request.target_ref),
                     public_tab_ref: Some(request.tab_ref),
-                    public_dialog_ref: None,
+                    upload_refs: Vec::new(),
                 })
             }
             TOOL_BROWSER_NAVIGATE => {
                 let request: BrowserNavigateRequest = parse_arguments(arguments)?;
                 request.validate().map_err(browser_contract_error_to_mcp)?;
-                let binding = self
-                    .validate_browser_interaction_context(principal, &request.context_id)
-                    .await?;
-                let resolved = self
-                    .interactions
-                    .lock()
-                    .await
+                let resolved = state
                     .browser_refs
                     .resolve_target_tab(&binding, &request.target_ref, &request.tab_ref)
                     .map_err(browser_ref_error_to_mcp)?;
@@ -2187,17 +2281,13 @@ impl V2NorthboundMcp {
                     },
                     public_target_ref: Some(request.target_ref),
                     public_tab_ref: Some(request.tab_ref),
-                    public_dialog_ref: None,
+                    upload_refs: Vec::new(),
                 })
             }
             TOOL_BROWSER_CLICK => {
                 let request: BrowserClickRequest = parse_arguments(arguments)?;
                 request.validate().map_err(browser_contract_error_to_mcp)?;
-                let binding = self
-                    .validate_browser_interaction_context(principal, &request.context_id)
-                    .await?;
                 let (resolved, target) = {
-                    let state = self.interactions.lock().await;
                     let resolved = state
                         .browser_refs
                         .resolve_target_tab(&binding, &request.target_ref, &request.tab_ref)
@@ -2235,17 +2325,13 @@ impl V2NorthboundMcp {
                     },
                     public_target_ref: Some(request.target_ref),
                     public_tab_ref: Some(request.tab_ref),
-                    public_dialog_ref: None,
+                    upload_refs: Vec::new(),
                 })
             }
             TOOL_BROWSER_TYPE => {
                 let request: BrowserTypeRequest = parse_arguments(arguments)?;
                 request.validate().map_err(browser_contract_error_to_mcp)?;
-                let binding = self
-                    .validate_browser_interaction_context(principal, &request.context_id)
-                    .await?;
                 let (resolved, element) = {
-                    let state = self.interactions.lock().await;
                     let resolved = state
                         .browser_refs
                         .resolve_target_tab(&binding, &request.target_ref, &request.tab_ref)
@@ -2275,17 +2361,13 @@ impl V2NorthboundMcp {
                     },
                     public_target_ref: Some(request.target_ref),
                     public_tab_ref: Some(request.tab_ref),
-                    public_dialog_ref: None,
+                    upload_refs: Vec::new(),
                 })
             }
             TOOL_BROWSER_DIALOG => {
                 let request: BrowserDialogRequest = parse_arguments(arguments)?;
                 request.validate().map_err(browser_contract_error_to_mcp)?;
-                let binding = self
-                    .validate_browser_interaction_context(principal, &request.context_id)
-                    .await?;
                 let (resolved, backend_dialog_id) = {
-                    let state = self.interactions.lock().await;
                     let resolved = state
                         .browser_refs
                         .resolve_target_tab(&binding, &request.target_ref, &request.tab_ref)
@@ -2321,17 +2403,13 @@ impl V2NorthboundMcp {
                     },
                     public_target_ref: Some(request.target_ref),
                     public_tab_ref: Some(request.tab_ref),
-                    public_dialog_ref: request.dialog_ref,
+                    upload_refs: Vec::new(),
                 })
             }
             TOOL_BROWSER_POINTER => {
                 let request: BrowserPointerRequest = parse_arguments(arguments)?;
                 request.validate().map_err(browser_contract_error_to_mcp)?;
-                let binding = self
-                    .validate_browser_interaction_context(principal, &request.context_id)
-                    .await?;
                 let (resolved, element, destination) = {
-                    let state = self.interactions.lock().await;
                     let resolved = state
                         .browser_refs
                         .resolve_target_tab(&binding, &request.target_ref, &request.tab_ref)
@@ -2386,17 +2464,13 @@ impl V2NorthboundMcp {
                     },
                     public_target_ref: Some(request.target_ref),
                     public_tab_ref: Some(request.tab_ref),
-                    public_dialog_ref: None,
+                    upload_refs: Vec::new(),
                 })
             }
             TOOL_BROWSER_UPLOAD_FILE => {
                 let request: BrowserUploadRequest = parse_arguments(arguments)?;
                 request.validate().map_err(browser_contract_error_to_mcp)?;
-                let binding = self
-                    .validate_browser_interaction_context(principal, &request.context_id)
-                    .await?;
                 let (resolved, element, staged_files) = {
-                    let mut state = self.interactions.lock().await;
                     let resolved = state
                         .browser_refs
                         .resolve_target_tab(&binding, &request.target_ref, &request.tab_ref)
@@ -2413,7 +2487,7 @@ impl V2NorthboundMcp {
                         .map_err(browser_ref_error_to_mcp)?;
                     let handles = state
                         .refs
-                        .consume_many(&request.file_refs, &binding, ScopedRefKind::UploadFile)
+                        .resolve_many(&request.file_refs, &binding, ScopedRefKind::UploadFile)
                         .map_err(scoped_ref_error_to_mcp)?;
                     let files = handles
                         .into_iter()
@@ -2434,17 +2508,13 @@ impl V2NorthboundMcp {
                     },
                     public_target_ref: Some(request.target_ref),
                     public_tab_ref: Some(request.tab_ref),
-                    public_dialog_ref: None,
+                    upload_refs: request.file_refs,
                 })
             }
             TOOL_BROWSER_DOWNLOAD => {
                 let request: BrowserDownloadRequest = parse_arguments(arguments)?;
                 request.validate().map_err(browser_contract_error_to_mcp)?;
-                let binding = self
-                    .validate_browser_interaction_context(principal, &request.context_id)
-                    .await?;
                 let (resolved, element) = {
-                    let state = self.interactions.lock().await;
                     let resolved = state
                         .browser_refs
                         .resolve_target_tab(&binding, &request.target_ref, &request.tab_ref)
@@ -2477,7 +2547,7 @@ impl V2NorthboundMcp {
                     },
                     public_target_ref: Some(request.target_ref),
                     public_tab_ref: Some(request.tab_ref),
-                    public_dialog_ref: None,
+                    upload_refs: Vec::new(),
                 })
             }
             _ => Err(McpError::invalid_params("Unknown V2 browser tool", None)),
@@ -2575,7 +2645,7 @@ impl V2NorthboundMcp {
         context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let prepared = match self
-            .prepare_browser_call(principal, tool_name, arguments)
+            .prepare_browser_call(principal, tool_name, arguments.clone())
             .await
         {
             Ok(prepared) => prepared,
@@ -2584,7 +2654,11 @@ impl V2NorthboundMcp {
         let command = DeviceCommand::Browser {
             command: prepared.command.clone(),
         };
-        let authorized = self.authorize_final_command(principal, command, None)?;
+        let mut authorized = self.authorize_final_command(principal, command, None)?;
+        authorized.browser_proof = Some(BrowserInboxProof {
+            tool_name: tool_name.to_owned(),
+            arguments,
+        });
         let public_operation_id = operation.operation_id.clone();
         let result = match self
             .execute_command(
@@ -2626,6 +2700,7 @@ impl V2NorthboundMcp {
                     capabilities.revision,
                     now_ms,
                 )?;
+                state.require_browser_publication(&prepared, &result, &public_operation_id)?;
                 Self::publicize_browser_result(state, prepared, result)
             })
             .await
@@ -2674,8 +2749,24 @@ impl V2NorthboundMcp {
                     window_id,
                     tabs,
                 },
-                BrowserBackendCommand::Bind { .. },
+                BrowserBackendCommand::Bind {
+                    process_id: expected_pid,
+                    window_id: expected_window,
+                    ..
+                },
             ) => {
+                let mut unique_tabs = HashSet::with_capacity(tabs.len());
+                if process_id != *expected_pid
+                    || window_id != *expected_window
+                    || tabs
+                        .iter()
+                        .any(|tab| !unique_tabs.insert(tab.backend_tab_id.as_str()))
+                {
+                    return Err(McpError::internal_error(
+                        "Browser binding result violated exact target contract",
+                        None,
+                    ));
+                }
                 let mut minted = Vec::with_capacity(tabs.len() + 1);
                 let target_ref = match state
                     .browser_refs
@@ -2848,7 +2939,6 @@ impl V2NorthboundMcp {
                 }
             }
             (BrowserBackendResult::NavigationCompleted, BrowserBackendCommand::Navigate { .. }) => {
-                Self::invalidate_browser_document(state, &prepared)?;
                 browser_json_response(json!({
                     "type": "browser_navigation_completed",
                     "completed": true,
@@ -2920,28 +3010,10 @@ impl V2NorthboundMcp {
                     action: BrowserDialogAction::Accept | BrowserDialogAction::Dismiss,
                     ..
                 },
-            ) => {
-                let target_ref = prepared
-                    .public_target_ref
-                    .as_deref()
-                    .ok_or_else(browser_public_ref_internal_error)?;
-                let tab_ref = prepared
-                    .public_tab_ref
-                    .as_deref()
-                    .ok_or_else(browser_public_ref_internal_error)?;
-                let dialog_ref = prepared
-                    .public_dialog_ref
-                    .as_deref()
-                    .ok_or_else(browser_public_ref_internal_error)?;
-                state
-                    .browser_refs
-                    .complete_dialog(&prepared.binding, target_ref, tab_ref, dialog_ref)
-                    .map_err(browser_ref_error_to_mcp)?;
-                browser_json_response(json!({
-                    "type": "browser_dialog_completed",
-                    "completed": true,
-                }))
-            }
+            ) => browser_json_response(json!({
+                "type": "browser_dialog_completed",
+                "completed": true,
+            })),
             (BrowserBackendResult::PointerCompleted, BrowserBackendCommand::Pointer { .. }) => {
                 browser_json_response(json!({
                     "type": "browser_pointer_completed",
@@ -3013,24 +3085,6 @@ impl V2NorthboundMcp {
                 None,
             )),
         }
-    }
-
-    fn invalidate_browser_document(
-        state: &mut NorthboundInteractionState,
-        prepared: &PreparedBrowserCall,
-    ) -> Result<(), McpError> {
-        let target_ref = prepared
-            .public_target_ref
-            .as_deref()
-            .ok_or_else(browser_public_ref_internal_error)?;
-        let tab_ref = prepared
-            .public_tab_ref
-            .as_deref()
-            .ok_or_else(browser_public_ref_internal_error)?;
-        state
-            .browser_refs
-            .invalidate_tab_document(&prepared.binding, target_ref, tab_ref)
-            .map_err(browser_ref_error_to_mcp)
     }
 
     async fn tools_for(&self, principal: &AuthenticatedClientPrincipal) -> Vec<Tool> {
@@ -3385,6 +3439,7 @@ impl V2NorthboundMcp {
         let AuthorizedSemanticCommand {
             mut command,
             native_ref,
+            browser_proof,
             recovery_target,
             semantic_constraint,
         } = authorized;
@@ -3433,6 +3488,24 @@ impl V2NorthboundMcp {
                 (None, None) => {}
                 _ => return Err(stale_native_ref_error()),
             }
+            let browser = match (browser_proof, &command) {
+                (Some(proof), DeviceCommand::Browser { command: finalized }) => {
+                    let prepared = Self::resolve_browser_call(
+                        &state,
+                        binding.clone(),
+                        &proof.tool_name,
+                        proof.arguments,
+                    )?;
+                    if &prepared.command != finalized {
+                        return Err(browser_ref_error_to_mcp(BrowserRefError::UnknownRef));
+                    }
+                    Some(prepared)
+                }
+                (None, DeviceCommand::Browser { .. }) | (Some(_), _) => {
+                    return Err(browser_public_ref_internal_error());
+                }
+                (None, _) => None,
+            };
             if context.ct.is_cancelled() {
                 return Err(operation_cancelled_error());
             }
@@ -3454,6 +3527,9 @@ impl V2NorthboundMcp {
                 )
                 .await;
             if pending.is_ok() {
+                if let Some(prepared) = browser {
+                    state.record_browser_inbox(prepared, &operation_id);
+                }
                 if inspection {
                     state.record_native_inspection(&binding.id, &operation_id);
                 }
@@ -3463,6 +3539,8 @@ impl V2NorthboundMcp {
                     state.expanding_scope.insert(binding.id.clone());
                     state.refs.invalidate_window_refs(&binding.id);
                     state.native_observations.remove(&binding.id);
+                    state.browser_bindings.remove(&binding.id);
+                    state.browser_refs.invalidate_context(binding.id.as_str());
                     state.delta_baselines.remove(&binding.id);
                 }
             }
@@ -8990,7 +9068,7 @@ mod tests {
                 command: bind_command,
                 public_target_ref: None,
                 public_tab_ref: None,
-                public_dialog_ref: None,
+                upload_refs: Vec::new(),
             },
             DeviceResult::Browser {
                 result: BrowserBackendResult::Bound {
@@ -9043,7 +9121,7 @@ mod tests {
                 command: inspect_command,
                 public_target_ref: Some(target_ref),
                 public_tab_ref: Some(tab_ref),
-                public_dialog_ref: None,
+                upload_refs: Vec::new(),
             },
             DeviceResult::Browser {
                 result: BrowserBackendResult::Snapshot {
@@ -10558,6 +10636,258 @@ mod tests {
             command,
             DeviceCommand::TerminateApplication { process_id: 42 }
         );
+    }
+
+    #[test]
+    fn browser_inbox_reuses_resolution_and_consumes_only_accepted_authority() {
+        let principal =
+            AuthenticatedClientPrincipal::new("https://auth.example", "browser").unwrap();
+        let mut state = NorthboundInteractionState::new();
+        let binding = state.contexts.open(&principal, "device", 1, 2, 1).unwrap();
+        let target = state.browser_refs.mint_target(&binding, "target").unwrap();
+        let tab = state
+            .browser_refs
+            .mint_tab(&binding, &target, "tab")
+            .unwrap();
+        let other_tab = state
+            .browser_refs
+            .mint_tab(&binding, &target, "other-tab")
+            .unwrap();
+        let other_snapshot = state
+            .browser_refs
+            .begin_snapshot(&binding, &target, &other_tab, "other-snapshot")
+            .unwrap();
+        let other_element = state
+            .browser_refs
+            .mint_action_element(
+                &binding,
+                &target,
+                &other_tab,
+                &other_snapshot,
+                "other-element",
+                &[BrowserAction::Click],
+            )
+            .unwrap();
+        let snapshot = state
+            .browser_refs
+            .begin_snapshot(&binding, &target, &tab, "snapshot")
+            .unwrap();
+        let element = state
+            .browser_refs
+            .mint_action_element(
+                &binding,
+                &target,
+                &tab,
+                &snapshot,
+                "element",
+                &[
+                    BrowserAction::Click,
+                    BrowserAction::Type,
+                    BrowserAction::Pointer,
+                    BrowserAction::Upload,
+                ],
+            )
+            .unwrap();
+        let continuation = state
+            .browser_refs
+            .mint_continuation(&binding, &target, &tab, &snapshot, "continuation")
+            .unwrap();
+        let dialog = state
+            .browser_refs
+            .mint_dialog(&binding, &target, &tab, "dialog")
+            .unwrap();
+        let file = state
+            .refs
+            .mint(&binding, ScopedRefKind::UploadFile, "file")
+            .unwrap();
+        let request = |fields: Value| {
+            let mut args =
+                json!({"context_id": binding.id.as_str(), "target_ref":target,"tab_ref":tab});
+            args.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            args.as_object().cloned()
+        };
+        let requests = [
+            (
+                TOOL_BROWSER_INSPECT,
+                request(json!({"continuation_ref":continuation,"include_screenshot":false})),
+            ),
+            (
+                TOOL_BROWSER_INSPECT,
+                request(json!({"scope_ref":element,"include_screenshot":false})),
+            ),
+            (
+                TOOL_BROWSER_CLICK,
+                request(
+                    json!({"target":{"kind":"element","element_ref":element},"input_route":"trusted"}),
+                ),
+            ),
+            (
+                TOOL_BROWSER_TYPE,
+                request(
+                    json!({"element_ref":element,"text":"fixture","mode":"insert_text","replace":true}),
+                ),
+            ),
+            (
+                TOOL_BROWSER_DIALOG,
+                request(json!({"dialog_ref":dialog,"action":"accept","delivery":"background"})),
+            ),
+            (
+                TOOL_BROWSER_POINTER,
+                request(
+                    json!({"element_ref":element,"action":"drag","destination_ref":element,"delta_x":0,"delta_y":0,"input_route":"trusted"}),
+                ),
+            ),
+            (
+                TOOL_BROWSER_UPLOAD_FILE,
+                request(json!({"element_ref":element,"file_refs":[file]})),
+            ),
+            (
+                TOOL_BROWSER_DOWNLOAD,
+                request(
+                    json!({"element_ref":element,"destination_name":"fixture.txt","max_bytes":128,"overwrite":false}),
+                ),
+            ),
+        ];
+        // Preparation and final resolution use the same function. Repeated
+        // preparation (e.g. denied auth or Busy) cannot consume authority.
+        for (tool, args) in &requests {
+            let first =
+                V2NorthboundMcp::resolve_browser_call(&state, binding.clone(), tool, args.clone())
+                    .unwrap();
+            let second =
+                V2NorthboundMcp::resolve_browser_call(&state, binding.clone(), tool, args.clone())
+                    .unwrap();
+            assert_eq!(first.command, second.command);
+        }
+        assert_eq!(
+            state
+                .refs
+                .resolve(&file, &binding, ScopedRefKind::UploadFile),
+            Ok("file")
+        );
+        let (tool, args) = &requests[6];
+        let upload =
+            V2NorthboundMcp::resolve_browser_call(&state, binding.clone(), tool, args.clone())
+                .unwrap();
+        state.record_browser_inbox(upload, "upload-accepted");
+        assert!(
+            state
+                .refs
+                .resolve(&file, &binding, ScopedRefKind::UploadFile)
+                .is_err()
+        );
+        for (tool, args) in &requests {
+            assert!(
+                V2NorthboundMcp::resolve_browser_call(&state, binding.clone(), tool, args.clone())
+                    .is_err(),
+                "{tool} reused retired authority"
+            );
+        }
+        assert!(
+            state
+                .browser_refs
+                .resolve_action(
+                    &binding,
+                    &target,
+                    &other_tab,
+                    &other_element,
+                    BrowserAction::Click
+                )
+                .is_ok()
+        );
+        // Late browser observations cannot publish after later accepted work.
+        let inspect_args = request(json!({"include_screenshot":false}));
+        let inspect_a = V2NorthboundMcp::resolve_browser_call(
+            &state,
+            binding.clone(),
+            TOOL_BROWSER_INSPECT,
+            inspect_args.clone(),
+        )
+        .unwrap();
+        let inspect_b = V2NorthboundMcp::resolve_browser_call(
+            &state,
+            binding.clone(),
+            TOOL_BROWSER_INSPECT,
+            inspect_args.clone(),
+        )
+        .unwrap();
+        state.record_browser_inbox(inspect_a, "inspection-a");
+        state.record_browser_inbox(inspect_b, "inspection-b");
+        let projected = V2NorthboundMcp::resolve_browser_call(
+            &state,
+            binding.clone(),
+            TOOL_BROWSER_INSPECT,
+            inspect_args,
+        )
+        .unwrap();
+        let result = DeviceResult::Browser {
+            result: BrowserBackendResult::Snapshot {
+                backend_snapshot_id: "snapshot-b".into(),
+                outline: String::new(),
+                action_refs: vec![],
+                content_refs: vec![],
+                complete: true,
+                omitted: 0,
+                backend_continuation: None,
+                screenshot: None,
+            },
+        };
+        assert!(
+            state
+                .require_browser_publication(&projected, &result, "inspection-a")
+                .is_err()
+        );
+        assert!(
+            state
+                .require_browser_publication(&projected, &result, "inspection-b")
+                .is_ok()
+        );
+        // Rebinding invalidates old tab authority and supersedes old binds.
+        let bind_args = json!({"context_id":binding.id.as_str(),"process_id":42,"window_id":9})
+            .as_object()
+            .cloned();
+        let bind = V2NorthboundMcp::resolve_browser_call(
+            &state,
+            binding.clone(),
+            TOOL_BROWSER_BIND,
+            bind_args.clone(),
+        )
+        .unwrap();
+        state.record_browser_inbox(bind, "bind-new");
+        assert!(
+            state
+                .require_browser_publication(&projected, &result, "inspection-b")
+                .is_err()
+        );
+        let bind = V2NorthboundMcp::resolve_browser_call(
+            &state,
+            binding.clone(),
+            TOOL_BROWSER_BIND,
+            bind_args,
+        )
+        .unwrap();
+        let wrong_window = DeviceResult::Browser {
+            result: BrowserBackendResult::Bound {
+                backend_target_id: "wrong".into(),
+                process_id: 42,
+                window_id: 10,
+                tabs: vec![],
+            },
+        };
+        assert!(
+            state
+                .require_browser_publication(&bind, &wrong_window, "bind-old")
+                .is_err()
+        );
+        assert!(
+            state
+                .require_browser_publication(&bind, &wrong_window, "bind-new")
+                .is_ok()
+        );
+        assert!(V2NorthboundMcp::publicize_browser_result(&mut state, bind, wrong_window).is_err());
+        assert!(state.browser_refs.is_empty());
     }
 
     #[test]

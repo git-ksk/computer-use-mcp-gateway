@@ -521,20 +521,35 @@ impl ScopedBackendRefRegistry {
         Ok(public_refs)
     }
 
+    pub fn resolve_many(
+        &self,
+        public_refs: &[String],
+        context: &InteractionContextBinding,
+        expected_kind: ScopedRefKind,
+    ) -> Result<Vec<String>, ScopedRefError> {
+        public_refs
+            .iter()
+            .map(|id| self.resolve(id, context, expected_kind).map(str::to_owned))
+            .collect()
+    }
+
     pub fn consume_many(
         &mut self,
         public_refs: &[String],
         context: &InteractionContextBinding,
         expected_kind: ScopedRefKind,
     ) -> Result<Vec<String>, ScopedRefError> {
-        let mut backend_refs = Vec::with_capacity(public_refs.len());
-        for public_ref in public_refs {
-            backend_refs.push(self.resolve(public_ref, context, expected_kind)?.to_owned());
-        }
+        let backend_refs = self.resolve_many(public_refs, context, expected_kind)?;
+        self.discard_resolved_refs(public_refs);
+        Ok(backend_refs)
+    }
+
+    /// Used only under the same interaction guard after successful
+    /// resolve_many and inbox insertion. No additional fallible work.
+    pub(crate) fn discard_resolved_refs(&mut self, public_refs: &[String]) {
         for public_ref in public_refs {
             self.refs.remove(public_ref);
         }
-        Ok(backend_refs)
     }
 
     pub fn resolve(

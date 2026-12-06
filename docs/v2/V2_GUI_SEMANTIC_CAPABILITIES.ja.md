@@ -201,7 +201,8 @@ context/device/generation/capability revision/kindに加え、取得元のexact 
 同じresolve_windowを通り、対象不一致をbackend呼出し前に拒否する。
 対象なしのgeneric mint/resolve/consumeではnative refを操作できない。
 desktop scopeへの拡張時はcompactだけでなく全native refを廃棄する。
-browser staging等のcarrier refと既存browser document lifecycleは別の既存制約のまま。
+browser staging等のcarrier refとbrowser document lifecycleは固有制約を維持しつつ、
+同じcontextual inbox受付境界に統合する。
 早期解決したprovider tokenだけでは受付けず、元のpublic refを保持して
 共通の最終受付で再検証する。
 
@@ -223,9 +224,17 @@ live bindingで成功結果を確認した場合のみdesktop scopeを公開す�
 
 これはinbox受付の順序であり、物理UIのtransactionではない。
 受付済み操作は既存の実行・復旧契約に従い、closeはcancelではない。
-既存backend session cleanupと受付済みqueued commandの順序、browser document/
-staged transfer refの最終再検証、別Context/provider変化、全経路の決定的な競合・
-phase boundary Handoff試験は引き続き受入条件とする。
+browserも同じresolverで認可前とinbox受付直前に再解決し、認可済みcommandとの
+一致を確認する。受付成功時のみ単回upload/continuation refを消費し、対象tabの
+旧page/dialog refを操作種別に応じて廃棄する。通常の文書観測はdialog refを保持し、
+dialog観測はpage refを保持する。後続mutationは両方廃棄。最新受付以外の観測公開は
+拒否する。prepare/bindは現時点ではContext内の以前のbrowser bindingを廃棄する
+保守的な契約とする（1 bindの複数tabは維持、独立windowは別Context）。
+wire shapeは不変だが参照寿命の変更なので旧client/実機互換性の受入が必要。
+
+既存backend session cleanupと受付済みqueued commandの順序、別Context間および
+native/browser/provider間の状態変化、全経路の決定的な競合・phase boundary Handoff・
+実機browser/transfer回帰試験は引き続き受入条件とする。
 
 ## 共通UI検証契約
 
