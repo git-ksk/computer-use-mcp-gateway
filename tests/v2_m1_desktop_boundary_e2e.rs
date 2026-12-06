@@ -638,6 +638,7 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&hub_state, std::fs::Permissions::from_mode(0o700))?;
     std::fs::set_permissions(&agent_state, std::fs::Permissions::from_mode(0o700))?;
+    let action_log = state_root.join("action-verify.jsonl");
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/mock_mcp_backend.py");
 
     let CertifiedKey { cert, signing_key } = generate_simple_self_signed(vec!["localhost".into()])?;
@@ -705,6 +706,12 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
                     fixture.to_string_lossy().into_owned(),
                     "--fail-inspect-window-id".into(),
                     "99".into(),
+                    "--action-verify-log".into(),
+                    action_log.to_string_lossy().into_owned(),
+                    "--fail-verify-window-id".into(),
+                    "98".into(),
+                    "--fail-action-window-id".into(),
+                    "96".into(),
                 ],
                 backend_version: "1.0.0".into(),
                 platform: "test".into(),
@@ -765,8 +772,7 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
     let endpoint = format!("http://{}/mcp", listener.local_addr()?);
     let http_server = tokio::spawn(async move { axum::serve(listener, router).await });
     let client = reqwest::Client::new();
-    let rpc = |name: &'static str, arguments: Value| {
-        let endpoint = endpoint.clone();
+    let rpc_at = |endpoint: String, name: &'static str, arguments: Value| {
         let client = client.clone();
         async move {
             let response = client
@@ -793,6 +799,7 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
             Ok::<Value, anyhow::Error>(body)
         }
     };
+    let rpc = |name, arguments| rpc_at(endpoint.clone(), name, arguments);
     let payload = |body: Value| -> Result<Value> {
         anyhow::ensure!(body.get("error").is_none(), "unexpected RPC error: {body}");
         anyhow::ensure!(
@@ -1030,6 +1037,175 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
         )?;
     }
     assert!(handle.desktop_quarantine().await.is_none());
+
+    // Separate principals with independently assigned capabilities; the
+    // fixture's HTTP trust boundary is unchanged.
+    let mut extra_servers = Vec::new();
+    let mut endpoints = Vec::new();
+    for (subject, verify_allowed) in [("click-only", false), ("action-verify", true)] {
+        let proxy =
+            TrustedProxyConfig::new("https://hub.example/mcp", "https://access.example", subject)?;
+        let mut policy = ClientAuthorizationPolicy::default();
+        for capability in [
+            DeviceCapability::PointerClick,
+            DeviceCapability::TypeText,
+            DeviceCapability::InspectWindow,
+        ] {
+            policy.allow_device_capability(proxy.principal(), handle.device_id(), capability);
+        }
+        if verify_allowed {
+            policy.allow_device_capability(
+                proxy.principal(),
+                handle.device_id(),
+                DeviceCapability::VerifyUiState,
+            );
+        }
+        let router =
+            build_trusted_proxy_router(V2NorthboundMcp::new(handle.clone(), policy), proxy);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        endpoints.push(format!("http://{}/mcp", listener.local_addr()?));
+        extra_servers.push(tokio::spawn(
+            async move { axum::serve(listener, router).await },
+        ));
+    }
+    let click_only = |name, args| rpc_at(endpoints[0].clone(), name, args);
+    let both = |name, args| rpc_at(endpoints[1].clone(), name, args);
+    let count = || {
+        std::fs::read_to_string(&action_log)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let post = json!({"expect":[{"type":"window_exists","exists":true}],"stable_samples":1});
+    let no_verify = payload(click_only("open_interaction_context", json!({})).await?)?;
+    let denied = click_only(
+        "click",
+        json!({"context_id":no_verify["context_id"],
+        "process_id":101,"window_id":77,"x":20,"y":30,"post_verify":post}),
+    )
+    .await?;
+    assert!(denied.to_string().contains("capability_not_authorized"));
+    assert_eq!(count(), 0);
+    payload(
+        click_only(
+            "close_interaction_context",
+            json!({"context_id":no_verify["context_id"]}),
+        )
+        .await?,
+    )?;
+    let action_ctx = payload(both("open_interaction_context", json!({})).await?)?;
+    let ctx = &action_ctx["context_id"];
+    let invalid = both(
+        "click",
+        json!({"context_id":ctx,"x":20,"y":30,"post_verify":post}),
+    )
+    .await?;
+    assert!(invalid.get("error").is_some());
+    assert_eq!(count(), 0);
+
+    let legacy = payload(
+        both(
+            "click",
+            json!({"context_id":ctx,"process_id":101,
+        "window_id":77,"x":20,"y":30}),
+        )
+        .await?,
+    )?;
+    assert_eq!(legacy["type"], "pointer_click_completed");
+    assert!(legacy.get("verification").is_none());
+    assert_eq!(count(), 1);
+    let op_id = handle.new_operation_id();
+    let args = json!({"context_id":ctx,"process_id":101,"window_id":77,"x":20,"y":30,
+        "operation_id":op_id,"post_verify":post});
+    let complete = payload(both("click", args.clone()).await?)?;
+    assert_eq!(complete["operation_id"], op_id);
+    assert_eq!(complete["action_completed"], true);
+    assert_eq!(complete["verified"], true);
+    assert_ne!(complete["verification_operation_id"], op_id);
+    assert_eq!(count(), 3);
+    let evidence = payload(both("get_operation", json!({"operation_id":op_id})).await?)?;
+    assert_eq!(evidence["state"], "succeeded");
+    let replay = both("click", args).await?;
+    assert_eq!(replay["result"]["isError"], true);
+    assert_eq!(count(), 3);
+
+    let typed = payload(
+        both(
+            "type_text",
+            json!({"context_id":ctx,"target_kind":"window",
+        "process_id":101,"window_id":77,"text":"fixture","post_verify":post}),
+        )
+        .await?,
+    )?;
+    assert_eq!(typed["action"]["type"], "type_text_completed");
+    assert_eq!(typed["verified"], true);
+    assert_eq!(count(), 5);
+    // The fixture reports one sample; default two-sample requirement may not
+    // be promoted to satisfied by the composite response.
+    let short = payload(
+        both(
+            "click",
+            json!({"context_id":ctx,"process_id":101,
+        "window_id":77,"x":20,"y":30,"post_verify":{"expect":post["expect"]}}),
+        )
+        .await?,
+    )?;
+    assert_eq!(short["action_completed"], true);
+    assert_eq!(short["verified"], false);
+    assert_eq!(short["verification"]["status"], "unknown");
+    assert_eq!(count(), 7);
+    let partial = payload(
+        both(
+            "click",
+            json!({"context_id":ctx,"process_id":101,
+        "window_id":98,"x":20,"y":30,"post_verify":post}),
+        )
+        .await?,
+    )?;
+    assert_eq!(partial["action_completed"], true);
+    assert_eq!(partial["verified"], false);
+    assert_eq!(partial["retry_safe"], false);
+    assert_eq!(partial["verification"]["status"], "unavailable");
+    assert_eq!(count(), 9);
+    let evidence = payload(
+        both(
+            "get_operation",
+            json!({"operation_id":partial["operation_id"]}),
+        )
+        .await?,
+    )?;
+    assert_eq!(evidence["state"], "succeeded");
+    let logs: Vec<Value> = std::fs::read_to_string(&action_log)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<_, _>>()?;
+    for pair in logs[1..].chunks_exact(2) {
+        assert_eq!(pair[1]["tool"], "verify_state");
+        assert_eq!(pair[0]["pid"], pair[1]["pid"]);
+        assert_eq!(pair[0]["window_id"], pair[1]["window_id"]);
+    }
+    // An ambiguous action must never start post verification.
+    let ambiguous_id = handle.new_operation_id();
+    let ambiguous = both(
+        "click",
+        json!({"context_id":ctx,"process_id":101,"window_id":96,
+        "x":20,"y":30,"operation_id":ambiguous_id,"post_verify":post}),
+    )
+    .await?;
+    assert_eq!(ambiguous["result"]["isError"], true);
+    assert!(ambiguous.to_string().contains(&ambiguous_id));
+    assert_eq!(count(), 10);
+    assert_eq!(
+        handle
+            .desktop_quarantine()
+            .await
+            .context("ambiguous fixture action")?
+            .operation_id,
+        ambiguous_id
+    );
+    for server in extra_servers {
+        server.abort();
+    }
     shutdown_tx.send(true)?;
     tokio::time::timeout(E2E_EVENTUALLY, agent_task)
         .await??

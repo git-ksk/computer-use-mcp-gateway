@@ -3005,6 +3005,137 @@ impl V2NorthboundMcp {
             })
     }
 
+    /// Opt-in, bounded one-action/one-observation composition. No exclusive
+    /// workflow lane, implicit focus, generic batching, or automatic replay.
+    async fn action_with_post_verification(
+        &self,
+        principal: &AuthenticatedClientPrincipal,
+        action: AuthorizedSemanticCommand,
+        binding: Option<&InteractionContextBinding>,
+        post: PostVerifyArgs,
+        operation: NorthboundOperationCall,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let binding = binding
+            .filter(|binding| binding.scope == InteractionScope::WindowScoped)
+            .ok_or_else(|| {
+                semantic_refusal_params_error(
+                    "post_verify requires a window-scoped interaction context",
+                    "window_scope_context_required",
+                )
+            })?;
+        let verify = post.into_command(&action.command)?;
+        // Preflight both permissions and semantic constraints before any
+        // mutation. Recheck the live binding and capability at each phase.
+        self.authorize_final_command(principal, verify.clone(), None)?;
+        self.validate_post_verify_binding(principal, binding)
+            .await?;
+        let action_id = operation.operation_id.clone();
+        let action_result = match self
+            .execute_command(principal, action, Some(binding), operation, context)
+            .await
+        {
+            Ok(
+                result @ (DeviceResult::PointerClickCompleted | DeviceResult::TypeTextCompleted),
+            ) => result,
+            Ok(_) => {
+                return Err(mcp_error_with_operation_id(
+                    McpError::internal_error("Action result mismatch", None),
+                    &action_id,
+                ));
+            }
+            Err(error) => {
+                return Ok(execution_error_response(mcp_error_with_operation_id(
+                    error, &action_id,
+                )));
+            }
+        };
+
+        // A completed action stays completed even if observation is denied,
+        // interrupted, unsatisfied or unavailable. Never repeat the action.
+        let mut response = json!({
+            "type": "action_with_post_verification",
+            "operation_id": action_id,
+            "action": action_result,
+            "action_completed": true,
+            "verified": false,
+            "retry_safe": false,
+        });
+        let mut verification_id = None;
+        let observed = async {
+            if context.ct.is_cancelled() {
+                return Err(operation_cancelled_error());
+            }
+            let live = self
+                .validate_post_verify_binding(principal, binding)
+                .await?;
+            let authorized = self.authorize_final_command(principal, verify.clone(), None)?;
+            let id = self.hub.new_operation_id();
+            verification_id = Some(id.clone());
+            log_northbound_operation_requested(
+                &id,
+                self.hub.device_id(),
+                DeviceCapability::VerifyUiState,
+                context.client_info(),
+            );
+            let result = self
+                .execute_command(
+                    principal,
+                    authorized,
+                    Some(&live),
+                    NorthboundOperationCall {
+                        operation_id: id,
+                        audit: OperationAuditMetadata::empty(),
+                    },
+                    context,
+                )
+                .await?;
+            self.validate_post_verify_binding(principal, &live).await?;
+            Ok::<_, McpError>(result)
+        }
+        .await;
+        response["verification_operation_id"] = json!(verification_id);
+        response["verification_attempted"] = json!(verification_id.is_some());
+        match observed {
+            Ok(result) => {
+                let (verified, verification) = post_verification_result(&verify, result);
+                response["verified"] = json!(verified);
+                response["verification"] = verification;
+            }
+            Err(error) => {
+                response["verification"] = json!({
+                    "status": "unavailable",
+                    "error": execution_error_payload(error),
+                });
+            }
+        }
+        Ok(CallToolResult::success(vec![ContentBlock::text(response.to_string())]).into())
+    }
+
+    async fn validate_post_verify_binding(
+        &self,
+        principal: &AuthenticatedClientPrincipal,
+        expected: &InteractionContextBinding,
+    ) -> Result<InteractionContextBinding, McpError> {
+        self.with_live_interactions(|state, generation, capabilities, now_ms| {
+            if !capabilities.supports(DeviceCapability::VerifyUiState) {
+                return Err(semantic_refusal_error(
+                    "UI verification capability is unavailable",
+                    "capability_unavailable",
+                ));
+            }
+            state.validate_expected_binding(
+                principal,
+                expected,
+                self.hub.device_id(),
+                generation,
+                capabilities.revision,
+                now_ms,
+            )
+        })
+        .await
+    }
+
     async fn execute_command(
         &self,
         principal: &AuthenticatedClientPrincipal,
@@ -3711,6 +3842,19 @@ impl ServerHandler for V2NorthboundMcp {
                 .await;
         }
 
+        let post_verify = if matches!(request.name.as_ref(), TOOL_CLICK | TOOL_TYPE_TEXT) {
+            arguments
+                .as_mut()
+                .and_then(|args| args.remove("post_verify"))
+                .map(|value| {
+                    serde_json::from_value::<PostVerifyArgs>(value).map_err(|_| {
+                        McpError::invalid_params("Invalid post_verify arguments", None)
+                    })
+                })
+                .transpose()?
+        } else {
+            None
+        };
         let mut recovery_target_override: Option<OperationRecoveryTarget> = None;
         let command_result: Result<DeviceCommand, McpError> = (|| match request.name.as_ref() {
             TOOL_LIST_APPS => Ok(DeviceCommand::ListApplications),
@@ -3983,13 +4127,11 @@ impl ServerHandler for V2NorthboundMcp {
             TOOL_VERIFY_UI_STATE => {
                 let args: VerifyUiStateArgs = parse_arguments(arguments)?;
                 validate_window_args(args.process_id, args.window_id)?;
-                validate_ui_predicates(&args.expect)?;
-                if args.timeout_ms > 10_000 || !(1..=5).contains(&args.stable_samples) {
-                    return Err(McpError::invalid_params(
-                        "Invalid UI verification bounds",
-                        None,
-                    ));
-                }
+                validate_ui_verification_bounds(
+                    &args.expect,
+                    args.timeout_ms,
+                    args.stable_samples,
+                )?;
                 if let Some(context_id) = args.context_id {
                     Ok(DeviceCommand::VerifyUiStateContextual {
                         context_id,
@@ -4223,6 +4365,21 @@ impl ServerHandler for V2NorthboundMcp {
 
         let authorized =
             self.authorize_final_command(&auth.principal, command, recovery_target_override)?;
+        if let Some(post_verify) = post_verify {
+            return self
+                .action_with_post_verification(
+                    &auth.principal,
+                    authorized,
+                    interaction_binding.as_ref(),
+                    post_verify,
+                    NorthboundOperationCall {
+                        operation_id,
+                        audit,
+                    },
+                    &context,
+                )
+                .await;
+        }
         let public_operation_id = recoverable_effectful_call.then(|| operation_id.clone());
         let mut result = match self
             .execute_command(
@@ -4973,6 +5130,13 @@ fn operation_cancelled_error() -> McpError {
 }
 
 fn execution_error_response(error: McpError) -> CallToolResponse {
+    CallToolResult::error(vec![ContentBlock::text(
+        execution_error_payload(error).to_string(),
+    )])
+    .into()
+}
+
+fn execution_error_payload(error: McpError) -> Value {
     let code = error
         .data
         .as_ref()
@@ -4985,6 +5149,14 @@ fn execution_error_response(error: McpError) -> CallToolResponse {
         "message": error.message,
         "retry_safe": false,
     });
+    if let Some(operation_id) = error
+        .data
+        .as_ref()
+        .and_then(|value| value.get("operation_id"))
+        .and_then(Value::as_str)
+    {
+        payload["operation_id"] = json!(operation_id);
+    }
     let blocking_operation_id = error
         .data
         .as_ref()
@@ -5008,7 +5180,7 @@ fn execution_error_response(error: McpError) -> CallToolResponse {
         add_confirmed_not_executed_guidance(&mut payload);
     }
     add_refusal_remediation(&mut payload, code);
-    CallToolResult::error(vec![ContentBlock::text(payload.to_string())]).into()
+    payload
 }
 
 fn tool_capability(name: &str) -> Option<DeviceCapability> {
@@ -5280,10 +5452,11 @@ fn all_tools() -> Vec<Tool> {
         .with_annotations(ToolAnnotations::new().read_only(true)),
         Tool::new(
             TOOL_CLICK,
-            "Click desktop coordinates through the enrolled computer-use backend.",
+            "Click through the enrolled computer-use backend. Optional post_verify checks bounded predicates on the same exact contextual window after a completed click; separate authorization and operation evidence, no automatic retry.",
             object_schema(
                 vec![
                     ("context_id", interaction_context_id_schema()),
+                    ("post_verify", post_verify_schema()),
                     ("x", signed_integer_schema()),
                     ("y", signed_integer_schema()),
                     ("element_ref", scoped_ref_schema()),
@@ -5325,10 +5498,11 @@ fn all_tools() -> Vec<Tool> {
         .with_annotations(ToolAnnotations::new().destructive(true).idempotent(false)),
         Tool::new(
             TOOL_TYPE_TEXT,
-            "Type text into the current foreground desktop application.",
+            "Type text through the enrolled computer-use backend. Optional post_verify checks bounded predicates on the same exact contextual window after completed input; separate authorization and operation evidence, no automatic retry.",
             object_schema(
                 vec![
                     ("context_id", interaction_context_id_schema()),
+                    ("post_verify", post_verify_schema()),
                     ("text", bounded_text_schema()),
                     ("target_kind", input_target_kind_schema()),
                     ("process_id", positive_integer_schema()),
@@ -6243,6 +6417,23 @@ fn ui_rect_schema() -> Value {
     })
 }
 
+fn post_verify_schema() -> Value {
+    Value::Object(
+        (*object_schema(
+            vec![
+                (
+                    "expect",
+                    bounded_array_schema(ui_predicate_schema(), 1, MAX_UI_PREDICATES as u64),
+                ),
+                ("timeout_ms", bounded_nonnegative_integer_schema(10_000)),
+                ("stable_samples", bounded_positive_integer_schema(5)),
+            ],
+            &["expect"],
+        ))
+        .clone(),
+    )
+}
+
 fn ui_predicate_schema() -> Value {
     json!({
         "oneOf": [
@@ -6430,6 +6621,130 @@ struct VerifyUiStateArgs {
     stable_samples: u8,
     #[serde(default)]
     include_screenshot: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PostVerifyArgs {
+    expect: Vec<UiPredicate>,
+    #[serde(default = "default_verify_timeout_ms")]
+    timeout_ms: u64,
+    #[serde(default = "default_stable_samples")]
+    stable_samples: u8,
+}
+
+impl PostVerifyArgs {
+    fn into_command(self, action: &DeviceCommand) -> Result<DeviceCommand, McpError> {
+        validate_ui_verification_bounds(&self.expect, self.timeout_ms, self.stable_samples)?;
+        let (context_id, process_id, window_id) = match action {
+            DeviceCommand::PointerClickAdvanced {
+                context_id: Some(context_id),
+                target:
+                    PointerTarget::WindowPhysical {
+                        process_id,
+                        window_id,
+                        ..
+                    }
+                    | PointerTarget::Element {
+                        process_id,
+                        window_id,
+                        ..
+                    },
+                ..
+            }
+            | DeviceCommand::TypeTextAdvanced {
+                context_id: Some(context_id),
+                target:
+                    InputTarget::Window {
+                        process_id,
+                        window_id: Some(window_id),
+                    }
+                    | InputTarget::WindowPoint {
+                        process_id,
+                        window_id,
+                        ..
+                    }
+                    | InputTarget::Element {
+                        process_id,
+                        window_id,
+                        ..
+                    },
+                ..
+            } => (context_id.clone(), *process_id, *window_id),
+            _ => {
+                return Err(McpError::invalid_params(
+                    "post_verify requires an exact contextual window target",
+                    None,
+                ));
+            }
+        };
+        validate_window_args(process_id, window_id)?;
+        Ok(DeviceCommand::VerifyUiStateContextual {
+            context_id,
+            process_id,
+            window_id,
+            predicates: self.expect,
+            timeout_ms: self.timeout_ms,
+            stable_samples: self.stable_samples,
+            include_screenshot: false,
+        })
+    }
+}
+
+fn validate_ui_verification_bounds(
+    expect: &[UiPredicate],
+    timeout_ms: u64,
+    stable_samples: u8,
+) -> Result<(), McpError> {
+    validate_ui_predicates(expect)?;
+    if timeout_ms > 10_000 || !(1..=5).contains(&stable_samples) {
+        return Err(McpError::invalid_params(
+            "Invalid UI verification bounds",
+            None,
+        ));
+    }
+    Ok(())
+}
+
+fn post_verification_result(command: &DeviceCommand, result: DeviceResult) -> (bool, Value) {
+    use crate::v2_m0::VerificationStatus;
+    if let (
+        DeviceCommand::VerifyUiStateContextual {
+            predicates: expected,
+            stable_samples,
+            ..
+        },
+        DeviceResult::UiStateVerification {
+            status,
+            stable,
+            samples,
+            predicates,
+            screenshot: None,
+        },
+    ) = (command, result)
+        && predicates.len() == expected.len()
+    {
+        let verified = status == VerificationStatus::Satisfied
+            && stable
+            && samples >= u32::from(*stable_samples)
+            && predicates
+                .iter()
+                .all(|predicate| predicate.status == VerificationStatus::Satisfied);
+        // A contradictory provider success is never reported as satisfied.
+        let status = if status == VerificationStatus::Satisfied && !verified {
+            VerificationStatus::Unknown
+        } else {
+            status
+        };
+        return (
+            verified,
+            json!({"status": status, "stable": stable, "samples": samples, "predicates": predicates}),
+        );
+    }
+    (
+        false,
+        json!({"status": "unavailable", "error": {"code": "verification_result_mismatch", "retry_safe": false}}),
+    )
 }
 
 fn default_max_ui_elements() -> u32 {

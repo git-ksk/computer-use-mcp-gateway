@@ -28,6 +28,9 @@ SLOW_TYPE_TEXT = False
 FAIL_START_SESSION = False
 FAIL_INSPECT_WINDOW_ID: int | None = None
 VERIFY_MARKER: str | None = None
+ACTION_VERIFY_LOG: str | None = None
+FAIL_VERIFY_WINDOW_ID: int | None = None
+FAIL_ACTION_WINDOW_ID: int | None = None
 ENDED_SESSIONS: set[str] = set()
 
 
@@ -41,6 +44,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--fail-start-session", action="store_true")
     parser.add_argument("--fail-inspect-window-id", type=int)
     parser.add_argument("--verify-marker")
+    parser.add_argument("--action-verify-log")
+    parser.add_argument("--fail-verify-window-id", type=int)
+    parser.add_argument("--fail-action-window-id", type=int)
     return parser.parse_args()
 
 
@@ -56,6 +62,14 @@ def touch(path: str | None, text: str) -> None:
     temporary = marker.with_name(f"{marker.name}.{os.getpid()}.tmp")
     temporary.write_text(text, encoding="utf-8")
     temporary.replace(marker)
+
+
+def log_action_verify(name: str, arguments: dict) -> None:
+    if ACTION_VERIFY_LOG:
+        # Fixture only: count invocations and exact target, never input text.
+        with open(ACTION_VERIFY_LOG, "a", encoding="utf-8") as log:
+            log.write(json.dumps({"tool": name, "pid": arguments.get("pid"),
+                                  "window_id": arguments.get("window_id")}) + "\n")
 
 
 def result(request_id: object, payload: dict) -> None:
@@ -313,6 +327,7 @@ def handle_request(message: dict) -> None:
             return
         if name == "type_text":
             arguments = params.get("arguments") or {}
+            log_action_verify(name, arguments)
             touch(
                 ARGS_MARKER,
                 json.dumps(arguments, sort_keys=True, separators=(",", ":")),
@@ -420,6 +435,10 @@ def handle_request(message: dict) -> None:
         if name == "verify_state":
             arguments = params.get("arguments") or {}
             touch(VERIFY_MARKER, "verify_state")
+            log_action_verify(name, arguments)
+            if FAIL_VERIFY_WINDOW_ID is not None and arguments.get("window_id") == FAIL_VERIFY_WINDOW_ID:
+                result(request_id, {"content": [{"type": "text", "text": "fixture verification refused"}], "isError": True})
+                return
             session = arguments.get("session")
             if session in ENDED_SESSIONS:
                 result(
@@ -468,6 +487,11 @@ def handle_request(message: dict) -> None:
         }:
             arguments = params.get("arguments") or {}
             session = arguments.get("session")
+            if name == "click":
+                log_action_verify(name, arguments)
+                if FAIL_ACTION_WINDOW_ID is not None and arguments.get("window_id") == FAIL_ACTION_WINDOW_ID:
+                    result(request_id, {"content": [{"type": "text", "text": "fixture action ambiguous"}], "isError": True})
+                    return
             if name == "start_session" and FAIL_START_SESSION:
                 result(
                     request_id,
@@ -615,6 +639,7 @@ def handle_notification(message: dict) -> None:
 def main() -> None:
     global CALL_MARKER, CANCEL_MARKER, ARGS_MARKER, SLOW_LIST_APPS, SLOW_TYPE_TEXT
     global FAIL_START_SESSION, FAIL_INSPECT_WINDOW_ID, VERIFY_MARKER
+    global ACTION_VERIFY_LOG, FAIL_VERIFY_WINDOW_ID, FAIL_ACTION_WINDOW_ID
     args = parse_args()
     CALL_MARKER = args.call_marker
     CANCEL_MARKER = args.cancel_marker
@@ -624,6 +649,9 @@ def main() -> None:
     FAIL_START_SESSION = args.fail_start_session
     FAIL_INSPECT_WINDOW_ID = args.fail_inspect_window_id
     VERIFY_MARKER = args.verify_marker
+    ACTION_VERIFY_LOG = args.action_verify_log
+    FAIL_VERIFY_WINDOW_ID = args.fail_verify_window_id
+    FAIL_ACTION_WINDOW_ID = args.fail_action_window_id
 
     for line in sys.stdin:
         line = line.strip()

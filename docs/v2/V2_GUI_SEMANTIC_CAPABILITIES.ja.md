@@ -135,6 +135,32 @@ ref公開後の端末状態変化は起こり得るため、後続の利用時�
 新旧Contextの並行要求、新世代での主体別上限枠の全回復、隔離なしを確認した。
 別の隔離Desktop境界試験で、バックエンド到達済みdragのAgent通信切断と所有者キャンセルを競合させ、再接続後もIndeterminate・隔離・再実行禁止が維持されることを確認した。Mac実機回帰は別途受入試験で検証する。
 
+## 操作後検証のオプトイン
+
+既存の `click` / `type_text` に任意の `post_verify` を追加する。
+`expect` は既存UI predicate 1〜8件、`timeout_ms` は0〜10,000（既定5,000）、
+`stable_samples` は1〜5（既定2）。正確なwindow-scoped ContextとPID/window IDを
+操作から引き継ぐ。別の対象・desktop/applicationのみの対象・スクリーンショットは
+この限定契約では指定できない。
+
+操作前に両capabilityとsemantic constraintを検証し、操作完了後にも
+live binding・観測認可を再検証する。各操作は既存admission・generation/revision
+fence・Handoff・永続証跡を通る。汎用batch実行機構や自動retryは追加しない。
+
+未指定時の既存action応答は不変。指定時は `action_with_post_verification` を返し、
+`operation_id`、`action`、`action_completed`、`verified`、
+`verification_attempted`、`verification_operation_id`（未試行時null）、
+`verification`、`retry_safe: false` で状態を区別する。
+試行IDはdispatch保証ではない。操作完了後に検証不能・unknown・unsatisfiedと
+なっても完了済み操作の状態は変えない。安定した必要サンプル数と全predicateの
+satisfiedが揃った場合だけverifiedをtrueとする。不整合な成功はunknownとする。
+操作失敗・Indeterminate時には検証を開始しない。応答喪失時は元のoperation IDを
+`get_operation` で確認し、必要なら別の読取専用検証を行い、操作を再実行しない。
+
+MCP呼出しは2回から1回になるが、端末操作は別々に認可される2回のまま。
+排他的transactionではなく、他の認可済み操作や人の操作が介在し得る。
+観測した状態は操作との因果関係の証明ではない。実機性能比較と回帰受入は残作業。
+
 ## Backend-neutral UI と coordinate model
 
 `InspectWindow` は AX/UIA/AT-SPI tree をそのまま転送しません。adapter は backend field を `UiRect`、`WindowInfo`、`UiElement`、semantic `UiRole` など bounded CUMG data に縮約します。unknown provider-specific role は backend vocabulary を外に漏らさず `other` に normalize します。

@@ -167,6 +167,55 @@ a completed inspection, forces an Agent reconnect, concurrently requests an
 old and a new context, and verifies the entire new-generation owner quota
 is available without desktop quarantine. An isolated Desktop boundary test also races Agent stream loss with owner cancellation after the mock backend has received a drag, then checks durable Indeterminate/quarantine, blocked subsequent mutation and no replay after reconnect. Real-Mac regression remains an acceptance test.
 
+### Opt-in post-action verification
+
+Existing `click` and `type_text` accept an optional `post_verify` object:
+`expect` (1–8 existing UI predicates), `timeout_ms` (0–10,000, default
+5,000), and `stable_samples` (1–5, default 2). For example:
+
+```json
+{
+  "context_id": "<current opaque context>",
+  "process_id": 101,
+  "window_id": 77,
+  "x": 20,
+  "y": 30,
+  "post_verify": {
+    "expect": [{"type": "window_exists", "exists": true}],
+    "stable_samples": 2
+  }
+}
+```
+
+The observation inherits the exact process/window and window-scoped context
+of the action. Desktop/application-only targets, alternate targets and
+screenshots are not supported in this opt-in contract. Both capabilities and
+semantic constraints are checked before mutation; the live binding and
+verification authorization are checked again after the action. Both commands
+use ordinary admission, generation/revision fences, Handoff and durable
+operation evidence. No general batch/workflow executor or replay is added.
+
+Without `post_verify`, the existing action arguments and result are unchanged.
+With it, a completed action returns `action_with_post_verification` with
+`operation_id`, `action`, `action_completed: true`, `verified`,
+`verification_attempted`, `verification_operation_id` (null if not attempted),
+`verification`, and `retry_safe: false`. An attempted verification ID is
+not a guarantee of dispatch. The completed action remains completed even
+if verification is unavailable, unknown or unsatisfied. Only a satisfied,
+stable result with sufficient samples and all requested predicates satisfied
+sets `verified: true`. A contradictory apparent success is unknown.
+An unsuccessful/indeterminate action stops the sequence and retains the
+ordinary operation recovery ID. If the response is lost, recover the original
+action via `get_operation`; a fresh read-only verification is a separate
+request, never a replay of the mutation.
+
+This is a convenience composition, not a transaction or exclusive workflow
+lane: other authorized actions or human activity can intervene, and an
+observed state does not prove the action caused it. No new focus escalation,
+implicit retry or durability relaxation is introduced. The opt-in path
+reduces two MCP calls to one while retaining two separately admitted device
+operations. Physical-device latency and regression acceptance remain open.
+
 ## Scoped backend references
 
 Raw backend snapshot/element handles never become northbound action authority. `inspect_window`
