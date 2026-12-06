@@ -512,3 +512,305 @@ async fn shell_and_cua_share_one_owner_fence_quarantine_and_resolution_boundary(
     let _ = std::fs::remove_dir_all(state_root);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -> Result<()> {
+    use computer_use_mcp_gateway::{
+        v2_m0::DeviceCapability,
+        v2_m0_trust::ClientAuthorizationPolicy,
+        v2_m1_northbound::{TrustedProxyConfig, V2NorthboundMcp, build_trusted_proxy_router},
+    };
+    use serde_json::{Value, json};
+    let cwd = std::env::current_dir()?;
+    let state_root = temp_dir("open-inspect");
+    let hub_state = state_root.join("hub");
+    let agent_state = state_root.join("agent");
+    std::fs::create_dir_all(&hub_state)?;
+    std::fs::create_dir_all(&agent_state)?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&hub_state, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::set_permissions(&agent_state, std::fs::Permissions::from_mode(0o700))?;
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/mock_mcp_backend.py");
+
+    let CertifiedKey { cert, signing_key } = generate_simple_self_signed(vec!["localhost".into()])?;
+    let cert_pem = cert.pem();
+    let cert_der = cert.der().to_vec();
+    let key_pem = signing_key.serialize_pem();
+    let device_identity = DeviceIdentity::generate();
+    let hub_identity = HubIdentity::generate();
+    let grant_authority = GrantAuthority::generate();
+
+    let (hub, handle) = SingleDeviceHub::new(
+        HubServiceConfig {
+            state_dir: hub_state.clone(),
+            heartbeat_timeout: E2E_HEARTBEAT_TIMEOUT,
+            max_agent_session_lifetime: Duration::from_secs(60 * 60),
+            agent_session_reauth_drain: Duration::from_secs(30),
+            checkpoint_generation_rollover_bytes: 512 * 1024,
+            max_queued_per_device: 4,
+            max_agent_sessions: 2,
+            max_agent_session_starts_per_minute: 60,
+        },
+        HubProvisionedMaterial {
+            hub_identity: hub_identity.clone(),
+            grant_signer: grant_authority.clone().into(),
+            device_verifier: device_identity.verifying_key(),
+            device_rotation: None,
+        },
+    )?;
+    let device_id = hub.device_id().to_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let server = tokio::spawn(async move {
+        Server::builder()
+            .tls_config(ServerTlsConfig::new().identity(Identity::from_pem(cert_pem, key_pem)))?
+            .add_service(
+                AgentControlServer::new(hub)
+                    .max_decoding_message_size(MAX_GRPC_TRANSPORT_MESSAGE_BYTES)
+                    .max_encoding_message_size(MAX_GRPC_TRANSPORT_MESSAGE_BYTES),
+            )
+            .serve_with_incoming(incoming)
+            .await
+    });
+
+    let mut agent = AgentService::new(
+        AgentServiceConfig {
+            hub_endpoint: format!("https://localhost:{}", address.port()),
+            hub_domain: "localhost".into(),
+            device_id,
+            allowed_file_roots: vec![cwd.clone(), state_root.clone()],
+            allowed_write_roots: vec![],
+            denied_write_subpaths: vec![],
+            allowed_cwd_roots: vec![cwd.clone(), state_root.clone()],
+            state_dir: agent_state,
+            ephemeral_data_parent: None,
+            heartbeat_interval: E2E_AGENT_HEARTBEAT_INTERVAL,
+            reconnect: ReconnectPolicy {
+                initial_delay: Duration::from_millis(10),
+                max_delay: Duration::from_millis(100),
+                max_attempts: 10,
+            },
+            cua: Some(CuaAgentConfig {
+                command: "python3".into(),
+                args: vec![
+                    fixture.to_string_lossy().into_owned(),
+                    "--fail-inspect-window-id".into(),
+                    "99".into(),
+                ],
+                backend_version: "1.0.0".into(),
+                platform: "test".into(),
+                revision: 1,
+                connect_timeout: Duration::from_secs(3),
+                tool_timeout: Duration::from_secs(30),
+                reconnect_attempts: 3,
+                reconnect_backoff: Duration::from_millis(20),
+                mutation_authority_dir: None,
+            }),
+        },
+        AgentProvisionedMaterial {
+            device_identity,
+            trusted_hub: hub_identity.verifier(),
+            grant_verifier: grant_authority.verifier(),
+            additional_grant_verifiers: vec![],
+            hub_rotation: None,
+            tls_root_der: cert_der,
+        },
+    )?;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let agent_task = tokio::spawn(async move { agent.run(shutdown_rx).await });
+    wait_online(&handle).await?;
+
+    let proxy = TrustedProxyConfig::new(
+        "https://hub.example/mcp",
+        "https://access.example",
+        "inspect-only",
+    )?;
+    let mut policy = ClientAuthorizationPolicy::default();
+    policy.allow_device_capability(
+        proxy.principal(),
+        handle.device_id(),
+        DeviceCapability::InspectWindow,
+    );
+    let router = build_trusted_proxy_router(V2NorthboundMcp::new(handle.clone(), policy), proxy);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}/mcp", listener.local_addr()?);
+    let http_server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let client = reqwest::Client::new();
+    let rpc = |name: &'static str, arguments: Value| {
+        let endpoint = endpoint.clone();
+        let client = client.clone();
+        async move {
+            let response = client
+                .post(endpoint)
+                .header("Origin", "https://hub.example")
+                .header("MCP-Protocol-Version", "2026-07-28")
+                .header("Mcp-Method", "tools/call")
+                .header("Mcp-Name", name)
+                .header("Accept", "application/json, text/event-stream")
+                .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":name,"arguments":arguments,"_meta":{
+                        "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities":{}
+                    }}
+                }))
+                .send()
+                .await?;
+            let status = response.status();
+            let body: Value = response.json().await?;
+            anyhow::ensure!(
+                status.is_success() || (status.as_u16() == 400 && body.get("error").is_some()),
+                "unexpected MCP status for {name}: {status}: {body}"
+            );
+            Ok::<Value, anyhow::Error>(body)
+        }
+    };
+    let payload = |body: Value| -> Result<Value> {
+        anyhow::ensure!(body.get("error").is_none(), "unexpected RPC error: {body}");
+        anyhow::ensure!(
+            body["result"]["isError"] != true,
+            "unexpected tool error: {body}"
+        );
+        let content = body["result"]["content"]
+            .as_array()
+            .context("missing content")?;
+        let text = content
+            .iter()
+            .find_map(|part| part["text"].as_str())
+            .context("missing text")?;
+        Ok(serde_json::from_str(text)?)
+    };
+    // Existing two-call path remains byte-shape compatible; new path returns the same
+    // typed snapshot with one new context and no raw provider tokens.
+    let opened = payload(rpc("open_interaction_context", json!({})).await?)?;
+    let legacy_context = opened["context_id"].as_str().context("legacy context")?;
+    let legacy = payload(
+        rpc(
+            "inspect_window",
+            json!({"context_id":legacy_context,
+        "process_id":101,"window_id":77,"include_screenshot":false}),
+        )
+        .await?,
+    )?;
+    assert!(legacy.get("context_id").is_none());
+    assert_eq!(legacy["type"], "window_snapshot");
+    assert_eq!(legacy["process_id"], 101);
+    let combined = payload(
+        rpc(
+            "inspect_window",
+            json!({"open_context":true,
+        "process_id":101,"window_id":77,"include_screenshot":false}),
+        )
+        .await?,
+    )?;
+    let context_id = combined["context_id"]
+        .as_str()
+        .context("combined context")?;
+    assert_ne!(context_id, legacy_context);
+    assert!(context_id.starts_with("ctx_"));
+    assert_eq!(combined["scope"], "window_scoped");
+    assert_eq!(combined["device_generation"], opened["device_generation"]);
+    assert_eq!(
+        combined["capability_revision"],
+        opened["capability_revision"]
+    );
+    assert_eq!(combined["process_id"], 101);
+    assert_eq!(combined["window_id"], 77);
+    assert_eq!(combined["screenshot"], Value::Null);
+    assert!(
+        combined["snapshot_ref"]
+            .as_str()
+            .unwrap()
+            .starts_with("ref_")
+    );
+    let elements = combined["elements"].as_array().context("elements")?;
+    assert_eq!(elements.len(), 2);
+    assert_eq!(elements[1]["parent_ref"], elements[0]["element_ref"]);
+    assert!(
+        elements[1]["element_ref"]
+            .as_str()
+            .unwrap()
+            .starts_with("ref_")
+    );
+    assert!(!combined.to_string().contains("sfixture1"));
+    assert_eq!(elements[1]["label"], legacy["elements"][1]["label"]);
+    // Neither the fresh context nor its refs grant click authority.
+    let denied = rpc(
+        "click",
+        json!({"context_id":context_id,
+        "process_id":101,"window_id":77,"element_ref":elements[1]["element_ref"]}),
+    )
+    .await?;
+    assert!(denied.get("error").is_some() || denied["result"]["isError"] == true);
+    assert!(denied.to_string().contains("capability_not_authorized"));
+    let invalid = rpc(
+        "inspect_window",
+        json!({"open_context":true,"context_id":context_id,
+        "process_id":101,"window_id":77}),
+    )
+    .await?;
+    assert!(invalid.get("error").is_some() || invalid["result"]["isError"] == true);
+    assert_eq!(
+        payload(
+            rpc(
+                "close_interaction_context",
+                json!({"context_id":context_id})
+            )
+            .await?
+        )?["closed"],
+        true
+    );
+    let stale = rpc(
+        "inspect_window",
+        json!({"context_id":context_id,"process_id":101,
+        "window_id":77,"include_screenshot":false}),
+    )
+    .await?;
+    assert!(stale.get("error").is_some() || stale["result"]["isError"] == true);
+    assert_eq!(
+        payload(
+            rpc(
+                "close_interaction_context",
+                json!({"context_id":legacy_context})
+            )
+            .await?
+        )?["closed"],
+        true
+    );
+    // More than the per-owner context quota of refused inspections must not
+    // exhaust it: each normally returned failure closes its newly opened context.
+    for _ in 0..=computer_use_mcp_gateway::v2_interaction_context::DEFAULT_MAX_CONTEXTS_PER_OWNER {
+        let failed = rpc(
+            "inspect_window",
+            json!({"open_context":true,
+            "process_id":101,"window_id":99,"include_screenshot":false}),
+        )
+        .await?;
+        assert_eq!(failed["result"]["isError"], true);
+        assert!(!failed.to_string().contains("context_id"));
+    }
+    let after_failure = payload(
+        rpc(
+            "inspect_window",
+            json!({"open_context":true,
+        "process_id":101,"window_id":77,"include_screenshot":false}),
+        )
+        .await?,
+    )?;
+    assert_eq!(after_failure["type"], "window_snapshot");
+    payload(
+        rpc(
+            "close_interaction_context",
+            json!({"context_id":after_failure["context_id"]}),
+        )
+        .await?,
+    )?;
+    shutdown_tx.send(true)?;
+    tokio::time::timeout(E2E_EVENTUALLY, agent_task)
+        .await??
+        .context("Agent shutdown")?;
+    http_server.abort();
+    server.abort();
+    std::fs::remove_dir_all(state_root)?;
+    Ok(())
+}

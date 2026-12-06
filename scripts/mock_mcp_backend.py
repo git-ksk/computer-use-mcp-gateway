@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic stdio MCP backend used only by V1 gateway quality tests.
+"""Deterministic stdio MCP backend shared by V1 and V2 contract tests.
 
 It deliberately implements a tiny tools-only surface:
 - noop: immediate, side-effect-free success
@@ -26,6 +26,7 @@ ARGS_MARKER: str | None = None
 SLOW_LIST_APPS = False
 SLOW_TYPE_TEXT = False
 FAIL_START_SESSION = False
+FAIL_INSPECT_WINDOW_ID: int | None = None
 VERIFY_MARKER: str | None = None
 ENDED_SESSIONS: set[str] = set()
 
@@ -38,6 +39,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--slow-list-apps", action="store_true")
     parser.add_argument("--slow-type-text", action="store_true")
     parser.add_argument("--fail-start-session", action="store_true")
+    parser.add_argument("--fail-inspect-window-id", type=int)
     parser.add_argument("--verify-marker")
     return parser.parse_args()
 
@@ -379,6 +381,9 @@ def handle_request(message: dict) -> None:
             return
         if name == "get_window_state":
             arguments = params.get("arguments") or {}
+            if FAIL_INSPECT_WINDOW_ID is not None and arguments.get("window_id") == FAIL_INSPECT_WINDOW_ID:
+                result(request_id, {"content": [{"type": "text", "text": "fixture inspection refused"}], "isError": True})
+                return
             content = []
             structured = {
                 "pid": arguments.get("pid", 101),
@@ -609,7 +614,7 @@ def handle_notification(message: dict) -> None:
 
 def main() -> None:
     global CALL_MARKER, CANCEL_MARKER, ARGS_MARKER, SLOW_LIST_APPS, SLOW_TYPE_TEXT
-    global FAIL_START_SESSION, VERIFY_MARKER
+    global FAIL_START_SESSION, FAIL_INSPECT_WINDOW_ID, VERIFY_MARKER
     args = parse_args()
     CALL_MARKER = args.call_marker
     CANCEL_MARKER = args.cancel_marker
@@ -617,6 +622,7 @@ def main() -> None:
     SLOW_LIST_APPS = args.slow_list_apps
     SLOW_TYPE_TEXT = args.slow_type_text
     FAIL_START_SESSION = args.fail_start_session
+    FAIL_INSPECT_WINDOW_ID = args.fail_inspect_window_id
     VERIFY_MARKER = args.verify_marker
 
     for line in sys.stdin:

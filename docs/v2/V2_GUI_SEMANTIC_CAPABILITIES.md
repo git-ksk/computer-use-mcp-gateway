@@ -115,6 +115,37 @@ cannot return to window scope in place. After expansion, window-only commands fa
 boundary; the caller must close the context and open a fresh one. This matches the Cua 0.19.3 session
 contract instead of bypassing its refusal behavior.
 
+### Opt-in context creation during window inspection
+
+For a known exact top-level window, call `inspect_window` once with
+`open_context: true` and omit `context_id`. The normal bounded snapshot
+response additionally contains `context_id`, `scope: "window_scoped"`,
+`device_generation`, and `capability_revision`. Use the returned CUMG refs
+only in that context, and explicitly close it when done.
+
+Example arguments:
+
+```json
+{"process_id":101,"window_id":77,"open_context":true,"include_screenshot":false}
+```
+
+This replaces the two northbound calls (open context, inspect window) with one.
+It does not perform discovery, input, focus changes or automatic scope expansion.
+The request still requires the exact live InspectWindow capability and ordinary
+semantic/Handoff admission. The command is generation/revision fenced before
+dispatch, and the new context is checked again before refs are published.
+On a normally returned failure the newly created context is closed, without
+replaying the inspection. A context whose response is lost is bounded by the
+existing owner quota and expiry, just like explicit open. A client must not
+blindly retry an unknown request.
+
+Existing calls with an explicit context or without a context retain their
+previous arguments, defaults and response shape. The new flag is optional and
+mutually exclusive with an existing context ID. Older clients can continue to
+use the original two-call workflow. This is not evidence of a 50% reduction
+across an entire GUI task; matched task-level and real-Mac measurements remain
+part of #433 acceptance.
+
 ## Scoped backend references
 
 Raw backend snapshot/element handles never become northbound action authority. `inspect_window`

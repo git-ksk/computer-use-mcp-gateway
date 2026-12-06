@@ -1424,10 +1424,10 @@ impl V2NorthboundMcp {
         }
     }
 
-    async fn open_interaction_context(
+    async fn create_interaction_context(
         &self,
         principal: &AuthenticatedClientPrincipal,
-    ) -> Result<CallToolResponse, McpError> {
+    ) -> Result<InteractionContextBinding, McpError> {
         let (generation, capabilities) = self
             .hub
             .current_session_binding()
@@ -1464,6 +1464,14 @@ impl V2NorthboundMcp {
             (binding, invalidated)
         };
         self.cleanup_backend_sessions(invalidated).await;
+        Ok(binding)
+    }
+
+    async fn open_interaction_context(
+        &self,
+        principal: &AuthenticatedClientPrincipal,
+    ) -> Result<CallToolResponse, McpError> {
+        let binding = self.create_interaction_context(principal).await?;
         let payload = json!({
             "context_id": binding.id.as_str(),
             "scope": "window_scoped",
@@ -1471,6 +1479,68 @@ impl V2NorthboundMcp {
             "capability_revision": binding.capability_revision,
         });
         Ok(CallToolResult::success(vec![ContentBlock::text(payload.to_string())]).into())
+    }
+
+    /// Open a fresh window-scoped context and perform exactly one read-only
+    /// inspection. The ordinary authorization/dispatch path remains the only
+    /// execution authority. A failed inspection must not expose usable refs.
+    async fn inspect_with_new_context(
+        &self,
+        principal: &AuthenticatedClientPrincipal,
+        mut args: InspectWindowArgs,
+        operation: NorthboundOperationCall,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let created = self.create_interaction_context(principal).await?;
+        let context_id = created.id.as_str().to_owned();
+        let target = (args.process_id, args.window_id);
+        args.context_id = Some(context_id.clone());
+        let result = async {
+            let (command, binding) = self
+                .prepare_contextual_command(principal, args.into_command())
+                .await?;
+            let binding = binding.ok_or_else(|| {
+                McpError::internal_error("New inspection lost its interaction binding", None)
+            })?;
+            let authorized = self.authorize_final_command(principal, command, None)?;
+            let snapshot = self
+                .execute_command(principal, authorized, Some(&binding), operation, context)
+                .await?;
+            if !matches!(&snapshot, DeviceResult::WindowSnapshot { process_id, window_id, .. }
+                if (*process_id, *window_id) == target)
+            {
+                return Err(semantic_refusal_error(
+                    "Inspection did not return the exact requested window",
+                    "window_snapshot_target_mismatch",
+                ));
+            }
+            let live = self
+                .validate_interaction_context(principal, &context_id)
+                .await?;
+            if live.device_generation != binding.device_generation
+                || live.capability_revision != binding.capability_revision
+                || live.scope != InteractionScope::WindowScoped
+            {
+                return Err(semantic_refusal_error(
+                    "Interaction context changed during inspection",
+                    "interaction_context_stale",
+                ));
+            }
+            let snapshot = self.publicize_window_snapshot(&live, snapshot).await?;
+            window_snapshot_response(snapshot, Some(&live))
+        }
+        .await;
+        if result.is_err() {
+            // Only close the context created by this call. Failure or a lost
+            // transport response never triggers another inspection or action.
+            // Any context left by an abruptly dropped request is bounded by
+            // the existing owner quota and expiry, just like explicit open.
+            let _ = self.close_interaction_context(principal, &context_id).await;
+        }
+        match result {
+            Ok(response) => Ok(response),
+            Err(error) => Ok(execution_error_response(error)),
+        }
     }
 
     async fn close_interaction_context(
@@ -2872,6 +2942,15 @@ impl V2NorthboundMcp {
             recovery_target,
             semantic_constraint,
         };
+        if let (Some(binding), Some(admission)) = (interaction_binding, handoff.as_ref())
+            && (binding.device_generation != admission.binding.generation
+                || binding.capability_revision != admission.binding.capability_revision)
+        {
+            return Err(semantic_refusal_error(
+                "Interaction context changed before dispatch",
+                "interaction_context_stale",
+            ));
+        }
         let pending = if let Some(admission) = handoff.as_ref() {
             if admission.verification_local_to_agent {
                 self.hub
@@ -2897,6 +2976,16 @@ impl V2NorthboundMcp {
                     )
                     .await
             }
+        } else if let Some(binding) = interaction_binding {
+            self.hub
+                .start_command_as_with_id_and_metadata_for_session(
+                    owner.clone(),
+                    operation_id.clone(),
+                    command,
+                    metadata,
+                    (binding.device_generation, binding.capability_revision),
+                )
+                .await
         } else {
             self.hub
                 .start_command_as_with_id_and_metadata(
@@ -3048,6 +3137,25 @@ impl ServerHandler for V2NorthboundMcp {
             capability,
             context.client_info(),
         );
+
+        if request.name.as_ref() == TOOL_INSPECT_WINDOW
+            && arguments.as_ref().and_then(|args| args.get("open_context"))
+                == Some(&Value::Bool(true))
+        {
+            let args: InspectWindowArgs = parse_arguments(arguments)?;
+            args.validate()?;
+            return self
+                .inspect_with_new_context(
+                    &auth.principal,
+                    args,
+                    NorthboundOperationCall {
+                        operation_id,
+                        audit,
+                    },
+                    &context,
+                )
+                .await;
+        }
 
         if matches!(
             request.name.as_ref(),
@@ -3770,41 +3878,8 @@ impl ServerHandler for V2NorthboundMcp {
             }
             TOOL_INSPECT_WINDOW => {
                 let args: InspectWindowArgs = parse_arguments(arguments)?;
-                validate_window_args(args.process_id, args.window_id)?;
-                if args
-                    .query
-                    .as_ref()
-                    .is_some_and(|query| query.len() > MAX_UI_QUERY_BYTES)
-                    || args.max_elements == 0
-                    || (args.max_elements as usize) > MAX_UI_ELEMENTS
-                    || args.max_depth == 0
-                    || args.max_depth > 64
-                {
-                    return Err(McpError::invalid_params(
-                        "Invalid window inspection bounds",
-                        None,
-                    ));
-                }
-                if let Some(context_id) = args.context_id {
-                    Ok(DeviceCommand::InspectWindowContextual {
-                        context_id,
-                        process_id: args.process_id,
-                        window_id: args.window_id,
-                        query: args.query,
-                        max_elements: args.max_elements,
-                        max_depth: args.max_depth,
-                        include_screenshot: args.include_screenshot,
-                    })
-                } else {
-                    Ok(DeviceCommand::InspectWindow {
-                        process_id: args.process_id,
-                        window_id: args.window_id,
-                        query: args.query,
-                        max_elements: args.max_elements,
-                        max_depth: args.max_depth,
-                        include_screenshot: args.include_screenshot,
-                    })
-                }
+                args.validate()?;
+                Ok(args.into_command())
             }
             TOOL_VERIFY_UI_STATE => {
                 let args: VerifyUiStateArgs = parse_arguments(arguments)?;
@@ -4130,36 +4205,8 @@ impl ServerHandler for V2NorthboundMcp {
                 ])
                 .into())
             }
-            DeviceResult::WindowSnapshot {
-                snapshot_ref,
-                process_id,
-                window_id,
-                elements,
-                elements_complete,
-                screenshot,
-            } => {
-                let screenshot_metadata = screenshot.as_ref().map(|image| {
-                    json!({
-                        "mime_type": image.mime_type,
-                        "width_pixels": image.width_pixels,
-                        "height_pixels": image.height_pixels,
-                    })
-                });
-                let metadata = json!({
-                    "type": "window_snapshot",
-                    "snapshot_ref": snapshot_ref,
-                    "process_id": process_id,
-                    "window_id": window_id,
-                    "elements": elements,
-                    "elements_complete": elements_complete,
-                    "screenshot": screenshot_metadata,
-                });
-                let mut content = Vec::new();
-                if let Some(image) = screenshot {
-                    content.push(ContentBlock::image(image.data_base64, image.mime_type));
-                }
-                content.push(ContentBlock::text(metadata.to_string()));
-                Ok(CallToolResult::success(content).into())
+            snapshot @ DeviceResult::WindowSnapshot { .. } => {
+                window_snapshot_response(snapshot, None)
             }
             DeviceResult::UiStateVerification {
                 status,
@@ -4203,6 +4250,53 @@ impl ServerHandler for V2NorthboundMcp {
             }
         }
     }
+}
+
+/// Only normalized, already-authorized snapshots enter this projection.
+/// The opt-in contextual form adds metadata; the legacy result is unchanged.
+fn window_snapshot_response(
+    result: DeviceResult,
+    new_context: Option<&InteractionContextBinding>,
+) -> Result<CallToolResponse, McpError> {
+    let DeviceResult::WindowSnapshot {
+        snapshot_ref,
+        process_id,
+        window_id,
+        elements,
+        elements_complete,
+        screenshot,
+    } = result
+    else {
+        return Err(McpError::internal_error("Expected a window snapshot", None));
+    };
+    let screenshot_metadata = screenshot.as_ref().map(|image| {
+        json!({
+            "mime_type": image.mime_type,
+            "width_pixels": image.width_pixels,
+            "height_pixels": image.height_pixels,
+        })
+    });
+    let mut metadata = json!({
+        "type": "window_snapshot",
+        "snapshot_ref": snapshot_ref,
+        "process_id": process_id,
+        "window_id": window_id,
+        "elements": elements,
+        "elements_complete": elements_complete,
+        "screenshot": screenshot_metadata,
+    });
+    if let Some(binding) = new_context {
+        metadata["context_id"] = json!(binding.id.as_str());
+        metadata["scope"] = json!("window_scoped");
+        metadata["device_generation"] = json!(binding.device_generation);
+        metadata["capability_revision"] = json!(binding.capability_revision);
+    }
+    let mut content = Vec::new();
+    if let Some(image) = screenshot {
+        content.push(ContentBlock::image(image.data_base64, image.mime_type));
+    }
+    content.push(ContentBlock::text(metadata.to_string()));
+    Ok(CallToolResult::success(content).into())
 }
 
 fn capability_is_live(
@@ -5476,10 +5570,11 @@ fn all_tools() -> Vec<Tool> {
         .with_annotations(ToolAnnotations::new().destructive(true).idempotent(false)),
         Tool::new(
             TOOL_INSPECT_WINDOW,
-            "Inspect one exact top-level window as a bounded backend-neutral UI element snapshot, optionally with a window screenshot.",
+            "Inspect one exact top-level window as a bounded backend-neutral UI element snapshot. Set open_context=true to create a fresh window-scoped context and return its ID with usable scoped refs (omit context_id). Set include_screenshot=false for text-only inspection.",
             object_schema(
                 vec![
                     ("context_id", interaction_context_id_schema()),
+                    ("open_context", boolean_schema()),
                     ("process_id", positive_integer_schema()),
                     ("window_id", positive_integer_schema()),
                     ("query", bounded_ui_query_schema()),
@@ -6144,6 +6239,8 @@ struct LaunchApplicationArgs {
 #[serde(deny_unknown_fields)]
 struct InspectWindowArgs {
     context_id: Option<String>,
+    #[serde(default)]
+    open_context: bool,
     process_id: u32,
     window_id: u64,
     query: Option<String>,
@@ -6153,6 +6250,56 @@ struct InspectWindowArgs {
     max_depth: u32,
     #[serde(default = "default_true")]
     include_screenshot: bool,
+}
+
+impl InspectWindowArgs {
+    fn validate(&self) -> Result<(), McpError> {
+        validate_window_args(self.process_id, self.window_id)?;
+        if self.open_context && self.context_id.is_some() {
+            return Err(McpError::invalid_params(
+                "open_context and context_id are mutually exclusive",
+                None,
+            ));
+        }
+        if self
+            .query
+            .as_ref()
+            .is_some_and(|query| query.len() > MAX_UI_QUERY_BYTES)
+            || self.max_elements == 0
+            || (self.max_elements as usize) > MAX_UI_ELEMENTS
+            || self.max_depth == 0
+            || self.max_depth > 64
+        {
+            return Err(McpError::invalid_params(
+                "Invalid window inspection bounds",
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    fn into_command(self) -> DeviceCommand {
+        if let Some(context_id) = self.context_id {
+            DeviceCommand::InspectWindowContextual {
+                context_id,
+                process_id: self.process_id,
+                window_id: self.window_id,
+                query: self.query,
+                max_elements: self.max_elements,
+                max_depth: self.max_depth,
+                include_screenshot: self.include_screenshot,
+            }
+        } else {
+            DeviceCommand::InspectWindow {
+                process_id: self.process_id,
+                window_id: self.window_id,
+                query: self.query,
+                max_elements: self.max_elements,
+                max_depth: self.max_depth,
+                include_screenshot: self.include_screenshot,
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -9571,6 +9718,65 @@ mod tests {
         assert_eq!(
             command,
             DeviceCommand::TerminateApplication { process_id: 42 }
+        );
+    }
+
+    #[test]
+    fn inspect_window_open_context_is_opt_in_and_validates_before_allocation() {
+        let parse = |value: Value| -> Result<InspectWindowArgs, McpError> {
+            parse_arguments(value.as_object().cloned())
+        };
+        let old = parse(json!({"process_id": 101, "window_id": 77})).unwrap();
+        assert!(!old.open_context);
+        assert!(old.include_screenshot);
+        old.validate().unwrap();
+        assert!(matches!(
+            old.into_command(),
+            DeviceCommand::InspectWindow { .. }
+        ));
+        let old_context = parse(json!({"process_id": 101, "window_id": 77,
+            "context_id": "ctx_0123456789abcdef0123456789abcdef"}))
+        .unwrap();
+        old_context.validate().unwrap();
+        assert!(matches!(
+            old_context.into_command(),
+            DeviceCommand::InspectWindowContextual { .. }
+        ));
+        let opt_in = parse(json!({"process_id": 101, "window_id": 77,
+            "open_context": true, "include_screenshot": false}))
+        .unwrap();
+        opt_in.validate().unwrap();
+        assert!(opt_in.open_context && !opt_in.include_screenshot);
+        for invalid in [
+            json!({"process_id": 101, "window_id": 77, "open_context": true,
+                "context_id": "ctx_0123456789abcdef0123456789abcdef"}),
+            json!({"process_id": 0, "window_id": 77, "open_context": true}),
+            json!({"process_id": 101, "window_id": 0, "open_context": true}),
+            json!({"process_id": 101, "window_id": 77, "open_context": true, "max_elements": 0}),
+            json!({"process_id": 101, "window_id": 77, "open_context": true, "max_depth": 65}),
+        ] {
+            assert!(parse(invalid).unwrap().validate().is_err());
+        }
+        assert!(
+            parse(json!({"process_id": 101, "window_id": 77, "open_context": "true"})).is_err()
+        );
+
+        let tool = all_tools()
+            .into_iter()
+            .find(|tool| tool.name.as_ref() == TOOL_INSPECT_WINDOW)
+            .unwrap();
+        let schema = serde_json::to_value(&tool.input_schema).unwrap();
+        assert_eq!(schema["properties"]["open_context"]["type"], "boolean");
+        assert!(
+            !schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|field| field == "open_context")
+        );
+        assert_eq!(
+            tool_capability(TOOL_INSPECT_WINDOW),
+            Some(DeviceCapability::InspectWindow)
         );
     }
 

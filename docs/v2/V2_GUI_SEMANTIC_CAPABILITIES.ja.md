@@ -93,6 +93,31 @@ ref kind
 
 context registry と scoped-ref registry は `OperationOwner` を置き換えません。quarantine ownership と indeterminate resolution は authenticated principal に bind されたままです。
 
+## ウィンドウ解析時の明示的なContext作成
+
+既知の正確なウィンドウについて、`inspect_window` に
+`open_context: true` を指定し、`context_id` を省略できます。
+従来の bounded snapshot に加え、`context_id`、`scope: "window_scoped"`、
+`device_generation`、`capability_revision` を返します。
+返却されたCUMG refはそのContextでのみ使用し、利用後は明示的にcloseします。
+
+```json
+{"process_id":101,"window_id":77,"open_context":true,"include_screenshot":false}
+```
+
+従来のContext作成・解析の2回のnorthbound呼び出しを1回にまとめます。
+自動探索・入力・フォーカス変更・scope拡大は行いません。
+正確なlive InspectWindow権限、既存semantic/Handoff admissionを維持し、
+dispatch前にgeneration/revisionをfence、ref公開前に新Contextを再検証します。
+通常の失敗応答時は新Contextをcloseし、解析を再実行しません。
+応答喪失でContextが残る場合も既存の主体別上限・有効期限の対象です。
+結果不明の要求を無条件に再試行しないでください。
+
+既存Context指定やContextなしの呼び出しは従来の引数・既定値・応答形式を維持します。
+新フラグは任意で既存Context IDとは排他的です。旧クライアントは従来手順を利用できます。
+GUIタスク全体で50%削減を証明したわけではなく、同条件タスク比較・Mac実機測定は
+#433の残存受入条件です。
+
 ## Backend-neutral UI と coordinate model
 
 `InspectWindow` は AX/UIA/AT-SPI tree をそのまま転送しません。adapter は backend field を `UiRect`、`WindowInfo`、`UiElement`、semantic `UiRole` など bounded CUMG data に縮約します。unknown provider-specific role は backend vocabulary を外に漏らさず `other` に normalize します。
