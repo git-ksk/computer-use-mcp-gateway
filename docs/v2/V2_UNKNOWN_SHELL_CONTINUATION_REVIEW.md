@@ -1,7 +1,8 @@
-# Unknown Shell outcome: continuation design review (draft)
+# Unknown Shell outcome: continuation design disposition
 
-Tracking: #426, #415, #419, #422. This is a proposal for independent review,
-not an approved policy or a release claim.
+Tracking: #426, #415, #419, #422. The maintainer requested implementation-team
+self-review. The recorded NO-GO retains the existing policy and is not an
+independent sign-off. See [release scope](V2_090_RELEASE_SCOPE.md).
 
 ## Problem and invariant
 
@@ -42,14 +43,14 @@ the existing low-impact retirement allowlist for Shell.
   replay-denial retention, cancellation, or reboot/restart behavior.
 - If any required evidence is absent or ambiguous, refuse the proposed path.
 
-## Proposed disposition for v0.9.0
+## Disposition for v0.9.0
 
 NO-GO for blanket unknown-outcome Shell clearance. Prioritize #415 and #419 to
 prevent and diagnose evidence loss. Do not implement a new admission or
-retirement transition in this draft. A narrower policy requires an explicit
+retirement transition in v0.9.0. A narrower policy requires an explicit
 separate design and independent approval, including external-effect analysis.
-#426 remains open pending independent review of this disposition and EN/JA
-operator guidance; #422 must record the reviewed outcome.
+#426 records the NO-GO disposition and the review method; #422 retains the
+final publication gate. No independent review is claimed.
 
 ## Review and validation
 

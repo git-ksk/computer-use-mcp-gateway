@@ -1,14 +1,15 @@
-# Shell の実行結果不明時の運用再開 — 設計レビュー案
+# Shell の実行結果不明時の運用再開 — 設計判定
 
-対象: #426、#415、#419、#422。独立レビュー前の案であり、承認済みの
-policy やリリースの証拠ではありません。
+対象: #426、#415、#419、#422。maintainer の依頼で実装担当による
+self-review を採用しました。既存 policy を維持する NO-GO 判定であり、
+独立レビュー済みとはしません。[release scope](V2_090_RELEASE_SCOPE.ja.md) を参照。
 
 任意の Shell は結果が失われる前にファイル、認証情報、プロセス、外部
 システムに副作用を与え得ます。再接続、経過時間、プロセス終了、正常な
 現在状態、本人認証だけでは、過去の副作用の有無を証明できません。
 既存 operation の Indeterminate、no-replay、隔離を維持します。
 
-| 方式 | 判定案 |
+| 方式 | 判定 |
 | --- | --- |
 | 再接続・timeout による自動解除 | NO-GO |
 | 本人認証だけによる任意 Shell の解除 | NO-GO |
@@ -23,8 +24,8 @@ generation binding、永続的な監査、新規 ID、古い ID の再実行拒�
 永続化失敗時の fail-closed を必須とします。purpose/HMAC は監査情報で
 あり、実行結果の証拠として扱いません。
 
-v0.9.0 では任意 Shell の包括的な隔離解除は NO-GO を提案します。
+v0.9.0 では任意 Shell の包括的な隔離解除は NO-GO とします。
 #415 と #419 を優先し、既存の認可・recovery・replay barrier は変更しません。
-#426 は独立レビューと判定記録が済むまで Open とし、#422 に反映します。
+#426 に判定・レビュー方法を記録し、#422 に最終公開 gate を残します。
 本書は実装・実機試験の完了を主張しません。詳細は
 [V2_UNKNOWN_SHELL_CONTINUATION_REVIEW.md](V2_UNKNOWN_SHELL_CONTINUATION_REVIEW.md) を参照。
