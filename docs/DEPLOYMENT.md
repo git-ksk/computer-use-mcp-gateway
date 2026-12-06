@@ -780,3 +780,13 @@ in-memory key. Local offline status reports unknown. The Hub also emits
 `v2_audit_key_load` at initialization. Neither signal reveals the key,
 fingerprint, key generation, or file path, nor asserts that a changed
 on-disk file is the same key as the one held in memory.
+
+For older installed single-Mac profiles without status-provider roots, the
+reviewed stopped-service upgrade provisions the exact
+`CUMG_V2_STATUS_INSTALL_ROOT` and `CUMG_V2_STATUS_RUN_ROOT` values together
+with audit-key preparation. Conflicting configured roots or explicit CLI
+overrides require operator migration; a valid existing key is never rotated.
+The storage capability remains opt-in through exact northbound and signer
+policies. Before changing either policy, retain owner-private originals; an
+old runtime must be paired with its old configuration as well as its old
+state. Never restore an older checkpoint over post-upgrade operations.

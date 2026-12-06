@@ -343,7 +343,7 @@ def validate_audit_key(path: Path) -> None:
         raise InstallError("audit fingerprint key unavailable or invalid") from exc
 
 
-def prepare_audit_key_upgrade(root: Path, hub_plist: Path, expected_label: str) -> None:
+def prepare_audit_key_upgrade(root: Path, hub_plist: Path, expected_label: str, run_root: Path | None = None) -> None:
     """Only call within the stopped-service phase of the reviewed upgrade."""
     if not root.is_absolute():
         raise InstallError("install root must be absolute")
@@ -364,6 +364,23 @@ def prepare_audit_key_upgrade(root: Path, hub_plist: Path, expected_label: str) 
         raise InstallError("Hub program arguments invalid")
     if any(arg == "--audit-fingerprint-secret-file" or arg.startswith("--audit-fingerprint-secret-file=") for arg in args):
         raise InstallError("explicit Hub audit key argument requires operator migration")
+    original_env = dict(env)
+    # A pre-status-provider installation has neither setting. The reviewed
+    # upgrade knows both roots; reject conflicting explicit overrides instead
+    # of silently changing the diagnostic authority boundary.
+    if run_root is not None:
+        if not run_root.is_absolute():
+            raise InstallError("status run root must be absolute")
+        for flag in ("--status-install-root", "--status-run-root"):
+            if any(arg == flag or arg.startswith(flag + "=") for arg in args):
+                raise InstallError("explicit Hub status root requires operator migration")
+        for name, value in (
+            ("CUMG_V2_STATUS_INSTALL_ROOT", str(root)),
+            ("CUMG_V2_STATUS_RUN_ROOT", str(run_root)),
+        ):
+            if name in env and env[name] != value:
+                raise InstallError("Hub status root mismatch")
+            env[name] = value
     if AUDIT_KEY_ENV in env:
         configured = env[AUDIT_KEY_ENV]
         if not isinstance(configured, str):
@@ -376,23 +393,25 @@ def prepare_audit_key_upgrade(root: Path, hub_plist: Path, expected_label: str) 
                 or ".." in candidate.parts or candidate.resolve() != candidate):
             raise InstallError("audit fingerprint key requires root-local operator migration")
         validate_audit_key(candidate)
+    else:
+        for directory in (root, root / "v2", root / "v2/secrets"):
+            if not directory.is_dir() or directory.is_symlink():
+                raise InstallError("audit fingerprint key directory missing or unsafe")
+            info = directory.lstat()
+            # Older installations may have an owner-owned 0755 install root.
+            # The actual secret directory and its v2 parent remain private.
+            forbidden = 0o022 if directory == root else 0o077
+            if info.st_uid != os.getuid() or info.st_mode & forbidden:
+                raise InstallError("audit fingerprint key directory permissions unsafe")
+        key = root / "v2/secrets" / AUDIT_KEY_NAME
+        # A previous interrupted upgrade may already have generated this key.
+        # Validate and reuse it; never rotate or silently repair it.
+        if not key.exists() and not key.is_symlink():
+            provision_audit_key(root)
+        validate_audit_key(key)
+        env[AUDIT_KEY_ENV] = str(key)
+    if env == original_env:
         return
-    for directory in (root, root / "v2", root / "v2/secrets"):
-        if not directory.is_dir() or directory.is_symlink():
-            raise InstallError("audit fingerprint key directory missing or unsafe")
-        info = directory.lstat()
-        # Older installations may have an owner-owned 0755 install root.
-        # The actual secret directory and its v2 parent remain private.
-        forbidden = 0o022 if directory == root else 0o077
-        if info.st_uid != os.getuid() or info.st_mode & forbidden:
-            raise InstallError("audit fingerprint key directory permissions unsafe")
-    key = root / "v2/secrets" / AUDIT_KEY_NAME
-    # A previous interrupted upgrade may already have generated this key.
-    # Validate and reuse it; never rotate or silently repair it.
-    if not key.exists() and not key.is_symlink():
-        provision_audit_key(root)
-    validate_audit_key(key)
-    env[AUDIT_KEY_ENV] = str(key)
     fd, name = tempfile.mkstemp(prefix=".cumg-audit-plist-", dir=hub_plist.parent)
     try:
         with os.fdopen(fd, "wb") as output:

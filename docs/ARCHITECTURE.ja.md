@@ -256,3 +256,10 @@ offline status は unknown です。起動時は `v2_audit_key_load` を記録�
 厳格試験では、実 checkpoint ENOSPC、予備領域解放後の一度の保存再試行、
 再起動時の exact proof / replay deny 復元を確認しました。予備領域消費後の
 直接保存成功は再試行として数えず、消費後の ENOSPC 拒否は HFS+ で確認します。
+
+status-provider root が未設定の旧 single-Mac profile では、停止中の
+upgrade で install/run root を明示設定します。既存の有効な監査鍵は
+維持し、root 不一致や明示 CLI override は operator migration を要求します。
+storage_capacity の grant は自動追加せず、northbound / signer の既存の
+対象 principal/device に限定して運用者が設定します。旧版への復旧には
+旧 policy も必要であり、新版での操作後に旧 checkpoint を上書きしません。

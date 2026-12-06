@@ -218,6 +218,35 @@ class ArtifactInstallTests(unittest.TestCase):
         self.assertEqual(key.read_bytes(), original)
         self.assertEqual(plist.read_bytes(), before)
 
+    def test_upgrade_migrates_missing_status_roots_without_rotating_key(self):
+        root, plist, label = self.audit_upgrade_fixture()
+        run_root = self.root.resolve() / "run"
+        mod.prepare_audit_key_upgrade(root, plist, label)
+        key = root / "v2/secrets" / mod.AUDIT_KEY_NAME
+        original = key.read_bytes()
+        mod.prepare_audit_key_upgrade(root, plist, label, run_root)
+        env = plistlib.loads(plist.read_bytes())["EnvironmentVariables"]
+        self.assertEqual(env["CUMG_V2_STATUS_INSTALL_ROOT"], str(root))
+        self.assertEqual(env["CUMG_V2_STATUS_RUN_ROOT"], str(run_root))
+        self.assertEqual(key.read_bytes(), original)
+        before = plist.read_bytes()
+        mod.prepare_audit_key_upgrade(root, plist, label, run_root)
+        self.assertEqual(plist.read_bytes(), before)
+        with self.assertRaisesRegex(mod.InstallError, "status root mismatch"):
+            mod.prepare_audit_key_upgrade(root, plist, label, self.root / "other")
+        self.assertEqual(plist.read_bytes(), before)
+
+    def test_upgrade_refuses_explicit_status_override_before_key_creation(self):
+        root, plist, label = self.audit_upgrade_fixture()
+        data = plistlib.loads(plist.read_bytes())
+        data["ProgramArguments"] = ["v2_hub", "--status-run-root=/other"]
+        plist.write_bytes(plistlib.dumps(data))
+        before = plist.read_bytes()
+        with self.assertRaisesRegex(mod.InstallError, "status root"):
+            mod.prepare_audit_key_upgrade(root, plist, label, self.root.resolve() / "run")
+        self.assertEqual(plist.read_bytes(), before)
+        self.assertFalse((root / "v2/secrets" / mod.AUDIT_KEY_NAME).exists())
+
     def test_upgrade_supports_legacy_readable_install_root(self):
         root, plist, label = self.audit_upgrade_fixture()
         root.chmod(0o755)

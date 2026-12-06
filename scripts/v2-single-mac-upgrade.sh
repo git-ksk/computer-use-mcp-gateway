@@ -1266,13 +1266,13 @@ fi
 
 # The Hub is stopped, its original plist is backed up, and existing authority
 # has been verified. Never change or rotate an already configured audit key.
-if ! python3 - "$SUPPORT_ROOT" "$ROOT" "$HUB_PLIST" "$HUB_LABEL" <<'PYAUDITKEY'
+if ! python3 - "$SUPPORT_ROOT" "$ROOT" "$HUB_PLIST" "$HUB_LABEL" "$RUN_ROOT" <<'PYAUDITKEY'
 import pathlib, sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, sys.argv[1])
 from v2_artifact_install import prepare_audit_key_upgrade
 try:
-    prepare_audit_key_upgrade(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), sys.argv[4])
+    prepare_audit_key_upgrade(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), sys.argv[4], pathlib.Path(sys.argv[5]))
 except Exception:
     # Do not expose a key, configured path, or private plist contents.
     print("REFUSED reason=audit_fingerprint_key_preparation_failed", file=sys.stderr)
