@@ -1752,12 +1752,12 @@ impl V2NorthboundMcp {
                 "window_scope_context_required",
             ));
         }
-        if let Some(element_ref) = command_scoped_ui_element_ref_mut(&mut command) {
+        if let Some((target, element_ref)) = command_scoped_ui_element_ref_mut(&mut command) {
             let backend_ref = {
                 let state = self.interactions.lock().await;
                 state
                     .refs
-                    .resolve(element_ref, &binding, ScopedRefKind::Element)
+                    .resolve_window(element_ref, &binding, ScopedRefKind::Element, target)
                     .map(str::to_owned)
                     .map_err(|_| {
                         semantic_refusal_error(
@@ -1860,7 +1860,7 @@ impl V2NorthboundMcp {
                     .collect();
             let mut public_refs = state
                 .refs
-                .mint_many_replacing(&binding, &raw_refs, retired)
+                .mint_window_batch(&binding, target, &raw_refs, retired)
                 .map_err(|_| {
                     semantic_refusal_error(
                         "Scoped snapshot references could not be allocated",
@@ -4574,12 +4574,8 @@ impl ServerHandler for V2NorthboundMcp {
                         None,
                     )
                 })?;
-            if let Some(base) = state.delta_baselines.remove(&id) {
-                state
-                    .refs
-                    .mint_many_replacing(binding, &[], &base.public_refs)
-                    .map_err(scoped_ref_mint_error_to_mcp)?;
-            }
+            state.delta_baselines.remove(&id);
+            state.refs.invalidate_window_refs(&id);
         }
         match result {
             DeviceResult::Screenshot {
@@ -4746,21 +4742,43 @@ fn capability_is_live(
     advertisement.is_some_and(|advertisement| advertisement.supports(capability))
 }
 
-fn command_scoped_ui_element_ref_mut(command: &mut DeviceCommand) -> Option<&mut String> {
+fn command_scoped_ui_element_ref_mut(
+    command: &mut DeviceCommand,
+) -> Option<((u32, u64), &mut String)> {
     match command {
         DeviceCommand::PointerClickAdvanced {
-            target: PointerTarget::Element { element_ref, .. },
+            target:
+                PointerTarget::Element {
+                    process_id,
+                    window_id,
+                    element_ref,
+                },
             ..
         }
         | DeviceCommand::TypeTextAdvanced {
-            target: InputTarget::Element { element_ref, .. },
+            target:
+                InputTarget::Element {
+                    process_id,
+                    window_id,
+                    element_ref,
+                },
             ..
         }
         | DeviceCommand::KeyboardInput {
-            target: InputTarget::Element { element_ref, .. },
+            target:
+                InputTarget::Element {
+                    process_id,
+                    window_id,
+                    element_ref,
+                },
             ..
         }
-        | DeviceCommand::SetUiValue { element_ref, .. } => Some(element_ref),
+        | DeviceCommand::SetUiValue {
+            process_id,
+            window_id,
+            element_ref,
+            ..
+        } => Some(((*process_id, *window_id), element_ref)),
         _ => None,
     }
 }
@@ -10345,8 +10363,9 @@ mod tests {
         let first = state.contexts.open(&principal, "device", 1, 2, 1).unwrap();
         let first_ref = state
             .refs
-            .mint(&first, ScopedRefKind::Element, "first")
-            .unwrap();
+            .mint_window_batch(&first, (1, 2), &[(ScopedRefKind::Element, "first")], &[])
+            .unwrap()
+            .remove(0);
         assert!(
             state
                 .validate_expected_binding(&principal, &first, "device", 1, 2, 2)
@@ -10368,7 +10387,7 @@ mod tests {
         assert!(
             state
                 .refs
-                .resolve(&first_ref, &first, ScopedRefKind::Element)
+                .resolve_window(&first_ref, &first, ScopedRefKind::Element, (1, 2))
                 .is_err()
         );
         let second = state.contexts.open(&principal, "device", 2, 3, 5).unwrap();
@@ -10551,8 +10570,9 @@ mod tests {
         ];
         for command in &mut commands {
             assert_eq!(
-                command_scoped_ui_element_ref_mut(command).map(|value| value.as_str()),
-                Some(public_ref.as_str())
+                command_scoped_ui_element_ref_mut(command)
+                    .map(|(target, value)| (target, value.as_str())),
+                Some(((42, 7), public_ref.as_str()))
             );
         }
 

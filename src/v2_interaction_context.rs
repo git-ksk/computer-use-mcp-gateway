@@ -352,6 +352,7 @@ struct ScopedBackendRef {
     device_generation: u64,
     capability_revision: u64,
     kind: ScopedRefKind,
+    window_target: Option<(u32, u64)>,
     backend_ref: String,
 }
 
@@ -394,25 +395,44 @@ impl ScopedBackendRefRegistry {
         Ok(self.mint_many(context, &[(kind, backend_ref)])?.remove(0))
     }
 
-    /// All-or-nothing ref allocation. Avoid a quota scan per snapshot element
-    /// and never leave unreachable refs after a rejected snapshot.
+    /// Unbound carrier refs (browser staging, etc.) never grant native UI
+    /// authority. Native snapshots/elements must use the exact-window path.
     pub fn mint_many(
         &mut self,
         context: &InteractionContextBinding,
         requested: &[(ScopedRefKind, &str)],
     ) -> Result<Vec<String>, ScopedRefError> {
-        self.mint_many_replacing(context, requested, &[])
+        self.mint_batch(context, None, requested, &[])
     }
 
-    /// Atomically replace an internally tracked snapshot batch, leaving all
-    /// other refs in this context untouched. The caller never supplies the
-    /// retirement list from the wire.
-    pub fn mint_many_replacing(
+    /// All-or-nothing window snapshot allocation and retirement. A previous
+    /// compact baseline may belong to another window of the SAME context;
+    /// the retirement list is internal, never supplied by the caller.
+    pub fn mint_window_batch(
         &mut self,
         context: &InteractionContextBinding,
+        target: (u32, u64),
         requested: &[(ScopedRefKind, &str)],
         retired: &[String],
     ) -> Result<Vec<String>, ScopedRefError> {
+        if target.0 == 0 || target.1 == 0 || context.scope != InteractionScope::WindowScoped {
+            return Err(ScopedRefError::WindowTargetMismatch);
+        }
+        self.mint_batch(context, Some(target), requested, retired)
+    }
+
+    fn mint_batch(
+        &mut self,
+        context: &InteractionContextBinding,
+        target: Option<(u32, u64)>,
+        requested: &[(ScopedRefKind, &str)],
+        retired: &[String],
+    ) -> Result<Vec<String>, ScopedRefError> {
+        if requested.iter().any(|(kind, _)| {
+            matches!(kind, ScopedRefKind::Snapshot | ScopedRefKind::Element) != target.is_some()
+        }) {
+            return Err(ScopedRefError::WindowTargetMismatch);
+        }
         let mut retiring = std::collections::HashSet::new();
         for id in retired {
             if let Some(reference) = self.refs.get(id) {
@@ -422,7 +442,7 @@ impl ScopedBackendRefRegistry {
                 ) {
                     return Err(ScopedRefError::KindMismatch);
                 }
-                self.resolve(id, context, reference.kind)?;
+                self.resolve_bound(id, context, reference.kind, reference.window_target)?;
                 retiring.insert(id.as_str());
             }
         }
@@ -460,6 +480,7 @@ impl ScopedBackendRefRegistry {
                     device_generation: context.device_generation,
                     capability_revision: context.capability_revision,
                     kind,
+                    window_target: target,
                     backend_ref: backend_ref.to_owned(),
                 },
             );
@@ -494,6 +515,40 @@ impl ScopedBackendRefRegistry {
         context: &InteractionContextBinding,
         expected_kind: ScopedRefKind,
     ) -> Result<&str, ScopedRefError> {
+        self.resolve_bound(public_ref, context, expected_kind, None)
+    }
+
+    pub fn resolve_window(
+        &self,
+        public_ref: &str,
+        context: &InteractionContextBinding,
+        expected_kind: ScopedRefKind,
+        target: (u32, u64),
+    ) -> Result<&str, ScopedRefError> {
+        if !matches!(
+            expected_kind,
+            ScopedRefKind::Snapshot | ScopedRefKind::Element
+        ) || context.scope != InteractionScope::WindowScoped
+        {
+            return Err(ScopedRefError::WindowTargetMismatch);
+        }
+        self.resolve_bound(public_ref, context, expected_kind, Some(target))
+    }
+
+    /// Scope expansion retires all native refs, not just a compact baseline.
+    pub fn invalidate_window_refs(&mut self, context_id: &InteractionContextId) {
+        self.refs.retain(|_, reference| {
+            reference.context_id != context_id.as_str() || reference.window_target.is_none()
+        });
+    }
+
+    fn resolve_bound(
+        &self,
+        public_ref: &str,
+        context: &InteractionContextBinding,
+        expected_kind: ScopedRefKind,
+        target: Option<(u32, u64)>,
+    ) -> Result<&str, ScopedRefError> {
         let reference = self
             .refs
             .get(public_ref)
@@ -512,6 +567,9 @@ impl ScopedBackendRefRegistry {
         }
         if reference.kind != expected_kind {
             return Err(ScopedRefError::KindMismatch);
+        }
+        if reference.window_target != target {
+            return Err(ScopedRefError::WindowTargetMismatch);
         }
         Ok(reference.backend_ref.as_str())
     }
@@ -588,6 +646,7 @@ pub enum ScopedRefError {
     GenerationMismatch,
     CapabilityRevisionMismatch,
     KindMismatch,
+    WindowTargetMismatch,
 }
 
 impl fmt::Display for ScopedRefError {
@@ -619,6 +678,86 @@ mod tests {
     }
 
     #[test]
+    fn native_refs_require_exact_window_and_scope_without_affecting_carriers() {
+        let mut contexts = manager();
+        let owner = principal("alice");
+        let binding = contexts.open(&owner, "device", 1, 2, 0).unwrap();
+        let mut refs = ScopedBackendRefRegistry::new(8).unwrap();
+        assert_eq!(
+            refs.mint(&binding, ScopedRefKind::Element, "native"),
+            Err(ScopedRefError::WindowTargetMismatch)
+        );
+        assert_eq!(
+            refs.mint_window_batch(&binding, (0, 3), &[(ScopedRefKind::Element, "native")], &[]),
+            Err(ScopedRefError::WindowTargetMismatch)
+        );
+        assert_eq!(
+            refs.mint_window_batch(
+                &binding,
+                (2, 3),
+                &[(ScopedRefKind::UploadFile, "file")],
+                &[]
+            ),
+            Err(ScopedRefError::WindowTargetMismatch)
+        );
+        let window = refs
+            .mint_window_batch(
+                &binding,
+                (2, 3),
+                &[
+                    (ScopedRefKind::Snapshot, "snapshot"),
+                    (ScopedRefKind::Element, "native"),
+                ],
+                &[],
+            )
+            .unwrap();
+        let carrier = refs
+            .mint(&binding, ScopedRefKind::UploadFile, "file")
+            .unwrap();
+        assert_eq!(
+            refs.resolve_window(&window[1], &binding, ScopedRefKind::Element, (2, 3)),
+            Ok("native")
+        );
+        for wrong in [(3, 3), (2, 4), (0, 3)] {
+            assert_eq!(
+                refs.resolve_window(&window[1], &binding, ScopedRefKind::Element, wrong),
+                Err(ScopedRefError::WindowTargetMismatch)
+            );
+        }
+        assert_eq!(
+            refs.resolve(&window[1], &binding, ScopedRefKind::Element),
+            Err(ScopedRefError::WindowTargetMismatch)
+        );
+        assert!(
+            refs.consume_many(&[window[1].clone()], &binding, ScopedRefKind::Element)
+                .is_err()
+        );
+        let mut desktop = binding.clone();
+        desktop.scope = InteractionScope::DesktopScoped;
+        assert!(
+            refs.resolve_window(&window[1], &desktop, ScopedRefKind::Element, (2, 3))
+                .is_err()
+        );
+        assert!(
+            refs.mint_window_batch(&desktop, (2, 3), &[(ScopedRefKind::Element, "native")], &[])
+                .is_err()
+        );
+        refs.invalidate_window_refs(&binding.id);
+        assert!(
+            refs.resolve_window(&window[1], &binding, ScopedRefKind::Element, (2, 3))
+                .is_err()
+        );
+        assert!(
+            refs.resolve_window(&window[0], &binding, ScopedRefKind::Snapshot, (2, 3))
+                .is_err()
+        );
+        assert_eq!(
+            refs.resolve(&carrier, &binding, ScopedRefKind::UploadFile),
+            Ok("file")
+        );
+    }
+
+    #[test]
     fn rotating_snapshot_batch_keeps_quota_and_other_refs() {
         let mut manager =
             InteractionContextManager::new(InteractionContextLimits::default()).unwrap();
@@ -628,47 +767,51 @@ mod tests {
         let other = manager.open(&principal("bob"), "device", 1, 1, 1).unwrap();
         let mut refs = ScopedBackendRefRegistry::new(3).unwrap();
         let keep = refs
-            .mint(&context, ScopedRefKind::Element, "legacy")
-            .unwrap();
+            .mint_window_batch(&context, (1, 2), &[(ScopedRefKind::Element, "legacy")], &[])
+            .unwrap()
+            .remove(0);
         let foreign = refs
-            .mint(&other, ScopedRefKind::Element, "foreign")
-            .unwrap();
+            .mint_window_batch(&other, (1, 2), &[(ScopedRefKind::Element, "foreign")], &[])
+            .unwrap()
+            .remove(0);
         let batch = [
             (ScopedRefKind::Snapshot, "snapshot"),
             (ScopedRefKind::Element, "element"),
         ];
-        let mut current = refs.mint_many(&context, &batch).unwrap();
+        let mut current = refs
+            .mint_window_batch(&context, (1, 2), &batch, &[])
+            .unwrap();
         for _ in 0..20 {
             let next = refs
-                .mint_many_replacing(&context, &batch, &current)
+                .mint_window_batch(&context, (1, 2), &batch, &current)
                 .unwrap();
             assert!(
-                refs.resolve(&current[1], &context, ScopedRefKind::Element)
+                refs.resolve_window(&current[1], &context, ScopedRefKind::Element, (1, 2))
                     .is_err()
             );
             assert_eq!(refs.len(), 4);
             current = next;
         }
         assert!(
-            refs.mint_many_replacing(&context, &[(ScopedRefKind::Element, "")], &current)
+            refs.mint_window_batch(&context, (1, 2), &[(ScopedRefKind::Element, "")], &current)
                 .is_err()
         );
         assert!(
-            refs.mint_many_replacing(&context, &batch, std::slice::from_ref(&foreign))
+            refs.mint_window_batch(&context, (1, 2), &batch, std::slice::from_ref(&foreign))
                 .is_err()
         );
         assert_eq!(
-            refs.resolve(&current[1], &context, ScopedRefKind::Element)
+            refs.resolve_window(&current[1], &context, ScopedRefKind::Element, (1, 2))
                 .unwrap(),
             "element"
         );
         assert_eq!(
-            refs.resolve(&keep, &context, ScopedRefKind::Element)
+            refs.resolve_window(&keep, &context, ScopedRefKind::Element, (1, 2))
                 .unwrap(),
             "legacy"
         );
         assert_eq!(
-            refs.resolve(&foreign, &other, ScopedRefKind::Element)
+            refs.resolve_window(&foreign, &other, ScopedRefKind::Element, (1, 2))
                 .unwrap(),
             "foreign"
         );
@@ -681,53 +824,65 @@ mod tests {
             .unwrap();
         let mut refs = ScopedBackendRefRegistry::new(3).unwrap();
         let existing = refs
-            .mint(&context, ScopedRefKind::Element, "existing")
-            .unwrap();
-        assert_eq!(
-            refs.mint_many(
+            .mint_window_batch(
                 &context,
+                (1, 2),
+                &[(ScopedRefKind::Element, "existing")],
+                &[],
+            )
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            refs.mint_window_batch(
+                &context,
+                (1, 2),
                 &[
                     (ScopedRefKind::Snapshot, "snapshot"),
                     (ScopedRefKind::Element, ""),
-                ]
+                ],
+                &[]
             ),
             Err(ScopedRefError::InvalidBackendRef)
         );
         assert_eq!(refs.len(), 1);
         assert_eq!(
-            refs.mint_many(
+            refs.mint_window_batch(
                 &context,
+                (1, 2),
                 &[
                     (ScopedRefKind::Snapshot, "snapshot"),
                     (ScopedRefKind::Element, "one"),
                     (ScopedRefKind::Element, "two"),
-                ]
+                ],
+                &[]
             ),
             Err(ScopedRefError::RefLimitExceeded)
         );
         assert_eq!(refs.len(), 1);
         let batch = refs
-            .mint_many(
+            .mint_window_batch(
                 &context,
+                (1, 2),
                 &[
                     (ScopedRefKind::Snapshot, "snapshot"),
                     (ScopedRefKind::Element, "one"),
                 ],
+                &[],
             )
             .unwrap();
         assert_eq!(refs.len(), 3);
         assert_eq!(
-            refs.resolve(&batch[0], &context, ScopedRefKind::Snapshot)
+            refs.resolve_window(&batch[0], &context, ScopedRefKind::Snapshot, (1, 2))
                 .unwrap(),
             "snapshot"
         );
         assert_eq!(
-            refs.resolve(&batch[1], &context, ScopedRefKind::Element)
+            refs.resolve_window(&batch[1], &context, ScopedRefKind::Element, (1, 2))
                 .unwrap(),
             "one"
         );
         assert_eq!(
-            refs.resolve(&existing, &context, ScopedRefKind::Element)
+            refs.resolve_window(&existing, &context, ScopedRefKind::Element, (1, 2))
                 .unwrap(),
             "existing"
         );
@@ -859,32 +1014,43 @@ mod tests {
         let second = contexts.open(&alice, "dev-a", 4, 9, 0).unwrap();
         let mut refs = ScopedBackendRefRegistry::new(4).unwrap();
         let public_ref = refs
-            .mint(&first, ScopedRefKind::Element, "backend-element-secret")
-            .unwrap();
+            .mint_window_batch(
+                &first,
+                (1, 2),
+                &[(ScopedRefKind::Element, "backend-element-secret")],
+                &[],
+            )
+            .unwrap()
+            .remove(0);
 
         assert_eq!(
-            refs.resolve(&public_ref, &second, ScopedRefKind::Element),
+            refs.resolve_window(&public_ref, &second, ScopedRefKind::Element, (1, 2)),
             Err(ScopedRefError::ContextMismatch)
         );
         assert_eq!(
-            refs.resolve(&public_ref, &first, ScopedRefKind::Snapshot),
+            refs.resolve_window(&public_ref, &first, ScopedRefKind::Snapshot, (1, 2)),
             Err(ScopedRefError::KindMismatch)
         );
 
         let mut wrong_generation = first.clone();
         wrong_generation.device_generation += 1;
         assert_eq!(
-            refs.resolve(&public_ref, &wrong_generation, ScopedRefKind::Element),
+            refs.resolve_window(
+                &public_ref,
+                &wrong_generation,
+                ScopedRefKind::Element,
+                (1, 2)
+            ),
             Err(ScopedRefError::GenerationMismatch)
         );
         let mut wrong_revision = first.clone();
         wrong_revision.capability_revision += 1;
         assert_eq!(
-            refs.resolve(&public_ref, &wrong_revision, ScopedRefKind::Element),
+            refs.resolve_window(&public_ref, &wrong_revision, ScopedRefKind::Element, (1, 2)),
             Err(ScopedRefError::CapabilityRevisionMismatch)
         );
         assert_eq!(
-            refs.resolve(&public_ref, &first, ScopedRefKind::Element),
+            refs.resolve_window(&public_ref, &first, ScopedRefKind::Element, (1, 2)),
             Ok("backend-element-secret")
         );
     }
@@ -972,10 +1138,14 @@ mod tests {
             let now_ms = index.saturating_mul(2);
             let context = contexts.open(&alice, "dev-a", 4, 9, now_ms).unwrap();
             for ref_index in 0..8 {
-                refs.mint(
+                refs.mint_window_batch(
                     &context,
-                    ScopedRefKind::Element,
-                    &format!("backend-element-{index}-{ref_index}"),
+                    (1, 2),
+                    &[(
+                        ScopedRefKind::Element,
+                        &format!("backend-element-{index}-{ref_index}"),
+                    )],
+                    &[],
                 )
                 .unwrap();
             }
@@ -998,8 +1168,14 @@ mod tests {
 
         let mut refs = ScopedBackendRefRegistry::new(4).unwrap();
         let public_ref = refs
-            .mint(&context, ScopedRefKind::Element, "backend-secret-ref")
-            .unwrap();
+            .mint_window_batch(
+                &context,
+                (1, 2),
+                &[(ScopedRefKind::Element, "backend-secret-ref")],
+                &[],
+            )
+            .unwrap()
+            .remove(0);
         let ref_debug = format!("{:?}", refs.refs.get(&public_ref).unwrap());
         assert!(!ref_debug.contains(&public_ref));
         assert!(!ref_debug.contains("backend-secret-ref"));

@@ -1053,6 +1053,8 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
         for capability in [
             DeviceCapability::PointerClick,
             DeviceCapability::TypeText,
+            DeviceCapability::KeyboardInput,
+            DeviceCapability::SetUiValue,
             DeviceCapability::InspectWindow,
         ] {
             policy.allow_device_capability(proxy.principal(), handle.device_id(), capability);
@@ -1210,6 +1212,40 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
     )?;
     assert!(legacy_inspect.get("delta_status").is_none());
     assert!(legacy_inspect.get("context_id").is_none());
+    // Legacy and compact snapshots share the exact-target binding, not
+    // provider-specific tokens. A wrong window or PID must fail before any
+    // effectful backend call, even with otherwise valid authorization.
+    for reference in [
+        &legacy_inspect["elements"][1]["element_ref"],
+        &bounded["elements"][1]["element_ref"],
+    ] {
+        for (pid, window) in [(101, 77), (102, 88)] {
+            for (tool, extra) in [
+                ("click", json!({})),
+                (
+                    "type_text",
+                    json!({"target_kind":"element","text":"fixture"}),
+                ),
+                (
+                    "keyboard_input",
+                    json!({"target_kind":"element","key":"return"}),
+                ),
+                ("set_ui_value", json!({"value":"fixture"})),
+            ] {
+                let mut args = json!({"context_id":delta_ctx, "process_id":pid,"window_id":window,"element_ref":reference});
+                args.as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                let denied = both(tool, args).await?;
+                assert!(
+                    denied.to_string().contains("ui_element_ref_stale"),
+                    "wrong-window ref for {tool} accepted or wrong error: {denied}"
+                );
+            }
+        }
+    }
+    assert_eq!(count(), 0);
+
     // Other context's opaque base is never accepted as a patch baseline.
     let other = payload(both("open_interaction_context", json!({})).await?)?;
     let resync = payload(

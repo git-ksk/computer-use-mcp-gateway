@@ -261,6 +261,21 @@ wire bytes): full 2,972 bytes, unchanged 883 bytes (-70.3%), one changed row
 1,127 bytes (-62.1%). These are fixture-specific, not real-desktop
 performance or whole-workflow latency acceptance evidence.
 
+### Shared native reference target boundary
+
+Ordinary and compact native snapshot/element refs use the same existing
+ScopedBackendRefRegistry and are bound to the exact inspected PID/window,
+in addition to context/device/generation/capability revision/kind.
+Click, type_text, keyboard_input and set_ui_value all resolve native
+element refs against that target before provider dispatch. Generic unbound
+mint/resolve/consume cannot grant native UI authority. Desktop scope
+expansion retires all native refs, not only the last compact baseline.
+Browser carrier refs and browser document lifecycle retain their existing
+constraints. This is the shared target-binding invariant, not completion
+of the concurrent prepare/enqueue/dispatch and observation-publication
+ordering gate; the existing admission/Handoff/durable execution model
+must still govern that gate.
+
 ### Shared UI verification contract
 
 Ordinary verification, post-action verification, and Agent-/Hub-side Handoff

@@ -192,6 +192,19 @@ Context close/expiry/generation/revision失効/scope expansionで削除。
 模擬12要素のJSON本文実測：完全2,972 bytes、変更なし883 bytes（70.3%減）、
 1要素変更1,127 bytes（62.1%減）。HTTP/TLS通信量や実機全体遅延の実測ではない。
 
+## 共通native refの対象制約
+
+通常・compact両方のsnapshot/element refは既存ScopedBackendRefRegistryで
+context/device/generation/capability revision/kindに加え、取得元のexact PID/window IDに
+束縛する。click/type_text/keyboard_input/set_ui_valueの全native element consumerが
+同じresolve_windowを通り、対象不一致をbackend呼出し前に拒否する。
+対象なしのgeneric mint/resolve/consumeではnative refを操作できない。
+desktop scopeへの拡張時はcompactだけでなく全native refを廃棄する。
+browser staging等のcarrier refと既存browser document lifecycleは別の既存制約のまま。
+これは対象制約の共通化であり、resolveからenqueue/dispatchまでの並行順序や
+旧観測の公開競合の最終受入ではない。既存の操作受付・Handoff・永続証跡を再利用し、
+次の共通境界で残る競合を検証する。
+
 ## 共通UI検証契約
 
 通常の `verify_ui_state`・`post_verify`・Agent/Hub側Handoffの判定は、

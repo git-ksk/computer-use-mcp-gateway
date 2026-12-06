@@ -507,8 +507,9 @@ def handle_request(message: dict) -> None:
         }:
             arguments = params.get("arguments") or {}
             session = arguments.get("session")
-            if name == "click":
+            if name in {"click", "press_key", "set_value"}:
                 log_action_verify(name, arguments)
+            if name == "click":
                 if FAIL_ACTION_WINDOW_ID is not None and arguments.get("window_id") == FAIL_ACTION_WINDOW_ID:
                     result(request_id, {"content": [{"type": "text", "text": "fixture action ambiguous"}], "isError": True})
                     return
