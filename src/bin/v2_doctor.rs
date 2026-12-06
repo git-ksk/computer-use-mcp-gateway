@@ -81,7 +81,7 @@ fn main() -> ExitCode {
             .agent_state_dir
             .unwrap_or_else(|| root.join("v2/state/agent"));
         let observation = local_storage_observation(&state);
-        println!("{}", observation);
+        println!("{observation}");
         return if observation["state_available_bytes"].is_null()
             || observation["temp_available_bytes"].is_null()
         {

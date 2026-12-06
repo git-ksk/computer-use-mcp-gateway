@@ -1092,7 +1092,7 @@ impl DeviceRegistry {
                 7 => capability_schema == 5, // released v0.4.0
                 // Persisted registry shape stayed at 8 while the live v0.5/v0.6
                 // capability schema advanced. Historical ads are discarded below.
-                8 => matches!(capability_schema, 6 | 7 | 8),
+                8 => matches!(capability_schema, 6..=8),
                 got => return Err(ControlError::UnsupportedControlSchema { got }),
             };
             if !valid_pairing {

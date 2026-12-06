@@ -668,10 +668,10 @@ mod real_storage_partition {
                 .any(|proof| proof.operation.operation_id == operation_id)
         );
         tokio::time::timeout(Duration::from_secs(8), async {
-            while !handle
+            while handle
                 .desktop_quarantine()
                 .await
-                .is_some_and(|q| q.operation_id == operation_id)
+                .is_none_or(|q| q.operation_id != operation_id)
             {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
