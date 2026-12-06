@@ -85,7 +85,7 @@ and do not isolate Tunnel overhead. No claim of 30% improvement is made.
   and action-result checks; report calls, bytes, success, latency, and refusal behavior.
 - Keep this issue open until the full matched candidate evaluation and regression gate.
 
-## Candidate instrumentation (not yet measured)
+## Candidate instrumentation (wire contract verified; workload not yet measured)
 
 The existing opt-in OpenTelemetry metrics provider now initializes nine closed
 `cumg.v2.latency.*` histograms (milliseconds) once at process startup.
@@ -100,8 +100,11 @@ Hub persistence (capture/commit/promotion), Hub encode+enqueue (not gRPC wire ti
 Agent persistence, Agent Computer Use (including staging/recovery), and Cua call
 (including lock wait/reconnect). They overlap and must not be summed or subtracted
 as mutually exclusive stage timings. Per-operation correlation, precise network
-and queue attribution, histogram export validation and measured overhead remain
-open. Histogram estimates are not exact sample quantiles. Explicit millisecond
+and queue attribution and measured overhead remain open. Histogram estimates are not exact sample quantiles. Explicit millisecond
 buckets now span 0.1–60,000 ms, including 125/150/175/200/225/250 ms to
-resolve the provisional 200 ms goal more closely. Actual exporter output
-and instrumentation overhead on an isolated candidate still require verification.
+resolve the provisional 200 ms goal more closely. The loopback OTLP gRPC receiver test now verifies all nine exported histogram
+names, ms units, explicit buckets (including the 200 ms boundary), sample counts
+and absence of point attributes using the production instrument builder. It
+uses synthetic values in an isolated test provider, not the production Hub/
+Agent workload. Actual stage distributions and instrumentation overhead on an
+isolated candidate still require measurement.

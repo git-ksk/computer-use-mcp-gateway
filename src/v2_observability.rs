@@ -206,17 +206,21 @@ const STAGE_LATENCY_BUCKETS_MS: &[f64] = &[
 
 static STAGE_HISTOGRAMS: OnceLock<[Histogram<f64>; LatencyStage::ALL.len()]> = OnceLock::new();
 
+fn build_stage_histograms(
+    meter: &opentelemetry::metrics::Meter,
+) -> [Histogram<f64>; LatencyStage::ALL.len()] {
+    LatencyStage::ALL.map(|stage| {
+        meter
+            .f64_histogram(stage.metric_name())
+            .with_unit("ms")
+            .with_boundaries(STAGE_LATENCY_BUCKETS_MS.to_vec())
+            .build()
+    })
+}
+
 fn init_stage_histograms() {
-    let meter = global::meter("computer-use-mcp-gateway");
-    STAGE_HISTOGRAMS.get_or_init(|| {
-        LatencyStage::ALL.map(|stage| {
-            meter
-                .f64_histogram(stage.metric_name())
-                .with_unit("ms")
-                .with_boundaries(STAGE_LATENCY_BUCKETS_MS.to_vec())
-                .build()
-        })
-    });
+    STAGE_HISTOGRAMS
+        .get_or_init(|| build_stage_histograms(&global::meter("computer-use-mcp-gateway")));
 }
 
 /// No clock read or metric instrument creation occurs on the request path when
@@ -597,6 +601,103 @@ mod tests {
         ] {
             assert!(!METRIC_ATTRIBUTE_KEYS.contains(&forbidden));
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn latency_histograms_reach_loopback_otlp_grpc_receiver() {
+        use opentelemetry::metrics::MeterProvider as _;
+        use opentelemetry_otlp::WithExportConfig as _;
+        use opentelemetry_proto::tonic::{
+            collector::metrics::v1::{
+                ExportMetricsServiceRequest, ExportMetricsServiceResponse,
+                metrics_service_server::{MetricsService, MetricsServiceServer},
+            },
+            metrics::v1::metric::Data,
+        };
+        #[derive(Clone)]
+        struct Receiver(tokio::sync::mpsc::UnboundedSender<ExportMetricsServiceRequest>);
+        #[tonic::async_trait]
+        impl MetricsService for Receiver {
+            async fn export(
+                &self,
+                request: tonic::Request<ExportMetricsServiceRequest>,
+            ) -> Result<tonic::Response<ExportMetricsServiceResponse>, tonic::Status> {
+                self.0
+                    .send(request.into_inner())
+                    .map_err(|_| tonic::Status::unavailable("fixture stopped"))?;
+                Ok(tonic::Response::new(ExportMetricsServiceResponse::default()))
+            }
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(MetricsServiceServer::new(Receiver(tx)))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let exporter = opentelemetry_otlp::MetricExporter::builder()
+            .with_tonic()
+            .with_endpoint(format!("http://{address}"))
+            .with_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter)
+            .build();
+        let histograms = build_stage_histograms(&provider.meter("cumg-otlp-fixture"));
+        for histogram in &histograms {
+            for value in [0.05, 190.0, 200.0, 201.0, 65000.0] {
+                histogram.record(value, &[]);
+            }
+        }
+        // Flush off the async runtime worker so the gRPC exporter and receiver
+        // can make progress. No process-global metrics or deployment secrets.
+        let flush = provider.clone();
+        tokio::task::spawn_blocking(move || flush.force_flush())
+            .await
+            .unwrap()
+            .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let metrics: Vec<_> = request
+            .resource_metrics
+            .iter()
+            .flat_map(|resource| &resource.scope_metrics)
+            .flat_map(|scope| &scope.metrics)
+            .collect();
+        assert_eq!(metrics.len(), LatencyStage::ALL.len());
+        for stage in LatencyStage::ALL {
+            let metric = metrics
+                .iter()
+                .find(|metric| metric.name == stage.metric_name())
+                .unwrap();
+            assert_eq!(metric.unit, "ms");
+            let Some(Data::Histogram(histogram)) = &metric.data else {
+                panic!("expected histogram")
+            };
+            assert_eq!(histogram.data_points.len(), 1);
+            let point = &histogram.data_points[0];
+            assert!(point.attributes.is_empty());
+            assert_eq!(point.explicit_bounds, STAGE_LATENCY_BUCKETS_MS);
+            assert_eq!(point.count, 5);
+            assert_eq!(point.bucket_counts.iter().sum::<u64>(), 5);
+            assert_eq!(point.bucket_counts[0], 1);
+            assert_eq!(*point.bucket_counts.last().unwrap(), 1);
+            let goal = STAGE_LATENCY_BUCKETS_MS
+                .iter()
+                .position(|bound| *bound == 200.0)
+                .unwrap();
+            assert_eq!(point.bucket_counts[goal], 2);
+            assert_eq!(point.bucket_counts[goal + 1], 1);
+        }
+        tokio::task::spawn_blocking(move || provider.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+        server.abort();
     }
 
     #[test]

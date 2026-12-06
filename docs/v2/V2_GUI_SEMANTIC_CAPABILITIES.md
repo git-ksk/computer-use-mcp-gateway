@@ -162,8 +162,11 @@ any time. Every later use still requires the existing validation, exact
 capability and session fences. Dropped transports remain subject to the
 existing bounded, lazily pruned context lifetime; no new background retry
 or cleanup worker is introduced. Explicit cancellation is checked before
-dispatch and during execution. Abrupt transport-loss/reconnect timing and
-real-Mac regression remain acceptance tests.
+dispatch and during execution. An isolated TLS Hub/Agent integration test now drops the HTTP response after
+a completed inspection, forces an Agent reconnect, concurrently requests an
+old and a new context, and verifies the entire new-generation owner quota
+is available without desktop quarantine. In-flight disconnect/cancellation
+timing and real-Mac regression remain acceptance tests.
 
 ## Scoped backend references
 

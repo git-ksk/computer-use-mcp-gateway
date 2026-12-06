@@ -70,6 +70,7 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_UI_WindowsAndMessaging"
 ] }
 [dev-dependencies]
+opentelemetry-proto = { version = "0.32.0", default-features = false, features = ["gen-tonic", "metrics"] }
 pretty_assertions = "1"
 proptest = "1"
 rcgen = "0.14"

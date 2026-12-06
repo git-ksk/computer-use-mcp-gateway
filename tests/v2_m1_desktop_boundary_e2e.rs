@@ -632,7 +632,27 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
         handle.device_id(),
         DeviceCapability::InspectWindow,
     );
-    let router = build_trusted_proxy_router(V2NorthboundMcp::new(handle.clone(), policy), proxy);
+    let held_response = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release_response = std::sync::Arc::new(tokio::sync::Notify::new());
+    let router = build_trusted_proxy_router(V2NorthboundMcp::new(handle.clone(), policy), proxy)
+        .layer(axum::middleware::from_fn({
+            let held = held_response.clone();
+            let release = release_response.clone();
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let held = held.clone();
+                let release = release.clone();
+                async move {
+                    let delay = request.headers().contains_key("x-cumg-test-hold-response");
+                    let response = next.run(request).await;
+                    if delay {
+                        held.notify_one();
+                        // Bound the fixture even if the client disappears.
+                        let _ = tokio::time::timeout(E2E_EVENTUALLY, release.notified()).await;
+                    }
+                    response
+                }
+            }
+        }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}/mcp", listener.local_addr()?);
     let http_server = tokio::spawn(async move { axum::serve(listener, router).await });
@@ -805,6 +825,103 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
         )
         .await?,
     )?;
+    // Lose an HTTP response after the read-only inspection has completed.
+    // The fixture holds only the response, not the Hub/Agent execution lane.
+    let before_reconnect = payload(
+        rpc(
+            "inspect_window",
+            json!({
+                "open_context":true,"process_id":101,"window_id":77,"include_screenshot":false
+            }),
+        )
+        .await?,
+    )?;
+    let old_generation = before_reconnect["device_generation"]
+        .as_u64()
+        .context("generation")?;
+    let lost = tokio::spawn(client.post(&endpoint)
+        .header("Origin", "https://hub.example")
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .header("Mcp-Method", "tools/call")
+        .header("Mcp-Name", "inspect_window")
+        .header("Accept", "application/json, text/event-stream")
+        .header("x-cumg-test-hold-response", "1")
+        .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+            "name":"inspect_window",
+            "arguments":{"open_context":true,"process_id":101,"window_id":77,"include_screenshot":false},
+            "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}
+        }})).send());
+    tokio::time::timeout(E2E_EVENTUALLY, held_response.notified()).await?;
+    assert!(!lost.is_finished());
+    lost.abort();
+    assert!(lost.await.unwrap_err().is_cancelled());
+    release_response.notify_one();
+    assert!(handle.desktop_quarantine().await.is_none());
+
+    // Force the isolated Agent stream closed, without draining the Hub.
+    // The reconnect must fence both known and lost-response contexts.
+    assert!(handle.close_live_session_for_shutdown().await);
+    let generation = tokio::time::timeout(E2E_EVENTUALLY, async {
+        loop {
+            if let Some(generation) = handle.current_generation().await
+                && generation > old_generation
+            {
+                break generation;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("fixture Agent failed to reconnect")?;
+    let fresh = payload(
+        rpc(
+            "inspect_window",
+            json!({
+                "open_context":true,"process_id":101,"window_id":77,"include_screenshot":false
+            }),
+        )
+        .await?,
+    )?;
+    assert_eq!(fresh["device_generation"], generation);
+    // Concurrent stale and current-context calls must not destroy the fresh one.
+    let (stale, current) = tokio::join!(
+        rpc(
+            "inspect_window",
+            json!({"context_id":before_reconnect["context_id"],
+            "process_id":101,"window_id":77,"include_screenshot":false})
+        ),
+        rpc(
+            "inspect_window",
+            json!({"context_id":fresh["context_id"],
+            "process_id":101,"window_id":77,"include_screenshot":false})
+        )
+    );
+    let stale = stale?;
+    assert!(stale.to_string().contains("interaction_context_stale"));
+    assert_eq!(payload(current?)?["type"], "window_snapshot");
+    payload(
+        rpc(
+            "close_interaction_context",
+            json!({"context_id":fresh["context_id"]}),
+        )
+        .await?,
+    )?;
+    // Allocate the full owner quota in the new generation; the lost response
+    // cannot leak a slot across reconnect.
+    let mut contexts = Vec::new();
+    for _ in 0..computer_use_mcp_gateway::v2_interaction_context::DEFAULT_MAX_CONTEXTS_PER_OWNER {
+        contexts.push(payload(rpc("open_interaction_context", json!({})).await?)?);
+    }
+    for context in contexts {
+        payload(
+            rpc(
+                "close_interaction_context",
+                json!({"context_id":context["context_id"]}),
+            )
+            .await?,
+        )?;
+    }
+    assert!(handle.desktop_quarantine().await.is_none());
     shutdown_tx.send(true)?;
     tokio::time::timeout(E2E_EVENTUALLY, agent_task)
         .await??
