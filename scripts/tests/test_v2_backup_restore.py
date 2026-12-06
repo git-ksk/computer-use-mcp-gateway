@@ -364,6 +364,26 @@ class BackupRestoreTests(unittest.TestCase):
         self.assertEqual(mod.collect_state(self.root, "hub")[0]["execution_sha256"], original_execution)
         self.assertEqual(mod.collect_state(self.root, "hub")[0]["quarantine_count"], 1)
 
+    def test_audit_key_is_preserved_in_owner_private_backup_and_restore(self):
+        key = self._write(self.root / "v2/secrets/audit-fingerprint.key", b"fixture-key-" + b"a" * 64)
+        hub = self.launchd / mod.PLISTS["com.github.git-ksk.cumg-v2-hub"]
+        data = plistlib.loads(hub.read_bytes())
+        data["EnvironmentVariables"]["CUMG_V2_AUDIT_FINGERPRINT_SECRET_FILE"] = str(key)
+        hub.write_bytes(plistlib.dumps(data))
+        original = key.read_bytes()
+        digest = self._backup()
+        copied = self.backup / "payload/v2/secrets/audit-fingerprint.key"
+        self.assertEqual(copied.read_bytes(), original)
+        self.assertEqual(copied.stat().st_mode & 0o077, 0)
+        self.assertNotIn(original, (self.backup / mod.BACKUP_MANIFEST).read_bytes())
+        self._prepare_clean_target()
+        stage = mod.stage_restore(self.backup, digest, stage=self.stage, check_services=False,
+                                  verify_codesign=False, semantic_validate=False)
+        mod.activate_restore(self.backup, digest, stage, check_services=False,
+                             verify_codesign=False, semantic_validate=False, start_services=False)
+        self.assertEqual(key.read_bytes(), original)
+        self.assertEqual(key.stat().st_mode & 0o077, 0)
+
     def test_external_manifest_anchor_rejects_wrong_digest(self):
         digest = self._backup()
         wrong = ("0" if digest[0] != "0" else "1") + digest[1:]

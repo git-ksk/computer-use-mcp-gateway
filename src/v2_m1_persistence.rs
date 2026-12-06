@@ -360,7 +360,7 @@ impl CheckpointStore {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn allocate_terminal_reserve(&self) -> Result<Option<File>, PersistenceError> {
         use fs2::FileExt;
-        const RESERVE_BYTES: u64 = 2 * MAX_CHECKPOINT_BYTES;
+        const RESERVE_BYTES: u64 = 8 * MAX_CHECKPOINT_BYTES;
         const MIN_AVAILABLE_BYTES: u64 = 64 * MAX_CHECKPOINT_BYTES;
         self.ensure_directory()?;
         if fs2::available_space(&self.directory).map_err(PersistenceError::Io)?
@@ -1275,6 +1275,149 @@ mod tests {
             })
             .unwrap();
         assert_eq!(attempts, 2);
+        let restarted = CheckpointStore::new(&directory, "agent").unwrap();
+        let restored: AgentPersistentState = restarted.load_latest().unwrap();
+        let (_, _, _, mut restored_execution, restored_proof) =
+            restored.restore_with_terminal_evidence().unwrap();
+        assert_eq!(restored_proof, vec![proof]);
+        assert_eq!(
+            restored_execution.begin(operation),
+            Err(crate::v2_m0_execution::ExecutionError::OperationReplay)
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    // Explicit physical test: only a fresh small, separate test volume supplied
+    // by the operator. Never fill the host filesystem or the live state root.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires isolated <=512 MiB disposable volume"]
+    fn physical_terminal_reserve_under_real_enospc() {
+        use std::os::unix::fs::MetadataExt;
+        let mount = PathBuf::from(
+            std::env::var_os("CUMG_TEST_ENOSPC_VOLUME").expect("isolated volume required"),
+        );
+        assert!(mount.is_absolute());
+        assert!(fs2::total_space(&mount).unwrap() <= 512 * 1024 * 1024);
+        let parent = mount.parent().unwrap();
+        assert_ne!(
+            fs::metadata(&mount).unwrap().dev(),
+            fs::metadata(parent).unwrap().dev()
+        );
+        assert_ne!(
+            fs::metadata(&mount).unwrap().dev(),
+            fs::metadata(std::env::temp_dir()).unwrap().dev()
+        );
+        let directory = mount.join("cumg-test-state");
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let store = CheckpointStore::new(&directory, "agent").unwrap();
+        let reserve = TerminalEvidenceReserve::new(&store);
+        assert!(reserve.file.lock().unwrap().is_some());
+        let hub = HubIdentity::generate();
+        let trusted_hub = TrustedHubIdentity::new(hub.verifier());
+        let grants = GrantLedger::new(GrantAuthority::generate().verifier());
+        let mut execution = AgentExecutionGate::default();
+        let operation = OperationRef {
+            device_id: "dev-a".into(),
+            device_generation: 7,
+            operation_id: "op-physical-shell-proof".into(),
+        };
+        execution.begin(operation.clone()).unwrap();
+        store
+            .save(
+                &AgentPersistentState::capture("dev-a", &trusted_hub, &grants, &execution).unwrap(),
+            )
+            .unwrap();
+        execution.finish(&operation.operation_id).unwrap();
+        let proof = AgentTerminalEvidence {
+            operation: operation.clone(),
+            capability_revision: 9,
+            capability: DeviceCapability::Shell,
+            dispatch_grant_id: "grant_physical".into(),
+            terminal_state: crate::v2_m0_execution::HubOperationState::Completed,
+            evidence: ExecutionEvidence::VerifiedAgentResult,
+        };
+        let terminal = AgentPersistentState::capture_with_terminal_evidence(
+            "dev-a",
+            &trusted_hub,
+            &grants,
+            &execution,
+            std::slice::from_ref(&proof),
+        )
+        .unwrap();
+        let mut filler = secure_create_new(&mount.join("cumg-test-filler")).unwrap();
+        // Actual bounded writes, not sparse files; reduce block size after the
+        // first ENOSPC to exhaust any remaining allocatable data blocks.
+        let mut written = 0usize;
+        for size in [64 * 1024, 4096, 512] {
+            let mut block = vec![0_u8; size];
+            loop {
+                assert!(written <= 512 * 1024 * 1024);
+                OsRng.fill_bytes(&mut block);
+                match filler.write(&block) {
+                    Ok(n) if n > 0 => written += n,
+                    Err(error) if error.kind() == std::io::ErrorKind::StorageFull => break,
+                    other => panic!("unexpected filler write: {other:?}"),
+                }
+            }
+        }
+        let _ = filler.sync_all();
+        let pressure = crate::v2_doctor::local_storage_observation(&directory);
+        assert!(pressure["state_available_bytes"].as_u64().unwrap() < 64 * 1024 * 1024);
+        assert_eq!(pressure["historical_execution_evidence"], false);
+        let mut attempts = 0;
+        let mut initial_checkpoint_enospc = false;
+        reserve.persist(|| {
+            attempts += 1;
+            eprintln!("physical ENOSPC attempt={attempts} available_bytes={}", fs2::available_space(&directory).unwrap());
+            let result = store.save(&terminal);
+            if attempts == 1 {
+                initial_checkpoint_enospc = matches!(&result, Err(PersistenceError::Io(e)) if e.kind() == std::io::ErrorKind::StorageFull);
+            }
+            result
+        }).unwrap();
+        assert_eq!(attempts, if initial_checkpoint_enospc { 2 } else { 1 });
+        assert_eq!(
+            reserve.file.lock().unwrap().is_none(),
+            initial_checkpoint_enospc
+        );
+        if std::env::var_os("CUMG_TEST_REQUIRE_RESERVE_RELEASE").is_some() {
+            assert!(
+                initial_checkpoint_enospc,
+                "actual checkpoint ENOSPC not reproduced"
+            );
+        }
+        eprintln!(
+            "physical_terminal_proof_committed initial_checkpoint_enospc={initial_checkpoint_enospc} attempts={attempts}"
+        );
+        if initial_checkpoint_enospc {
+            // The one-shot reserve is consumed. Fill the released capacity
+            // again and prove a later write fails without changing the
+            // authoritative sequence or retrying a command.
+            let sequence = store.latest_sequence().unwrap();
+            let block = vec![0x5a; 512];
+            loop {
+                assert!(written <= 512 * 1024 * 1024);
+                match filler.write(&block) {
+                    Ok(n) if n > 0 => written += n,
+                    Err(error) if error.kind() == std::io::ErrorKind::StorageFull => break,
+                    other => panic!("unexpected second filler write: {other:?}"),
+                }
+            }
+            let mut retries = 0;
+            let failed = reserve.persist(|| {
+                retries += 1;
+                store.save(&terminal)
+            });
+            assert!(
+                matches!(failed, Err(PersistenceError::Io(error)) if error.kind() == std::io::ErrorKind::StorageFull)
+            );
+            assert_eq!(retries, 1);
+            assert_eq!(store.latest_sequence().unwrap(), sequence);
+        }
+        drop(filler);
+        fs::remove_file(mount.join("cumg-test-filler")).unwrap();
         let restarted = CheckpointStore::new(&directory, "agent").unwrap();
         let restored: AgentPersistentState = restarted.load_latest().unwrap();
         let (_, _, _, mut restored_execution, restored_proof) =

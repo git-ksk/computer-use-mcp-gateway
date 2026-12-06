@@ -191,7 +191,7 @@ class ArtifactInstallTests(unittest.TestCase):
                 mod.provision_audit_key(root)
 
     def audit_upgrade_fixture(self):
-        root = self.root / "upgrade"
+        root = self.root.resolve() / "upgrade"
         for directory in (root, root / "v2", root / "v2/secrets"):
             mod.private_dir(directory)
         plist = self.root / "hub.plist"
@@ -226,7 +226,7 @@ class ArtifactInstallTests(unittest.TestCase):
 
     def test_upgrade_preserves_custom_key_and_refuses_ambiguous_cli_override(self):
         root, plist, label = self.audit_upgrade_fixture()
-        key = self.root / "custom.key"
+        key = root / "v2/secrets/custom.key"
         key.write_text("a" * 64)
         key.chmod(0o600)
         data = plistlib.loads(plist.read_bytes())
@@ -242,6 +242,20 @@ class ArtifactInstallTests(unittest.TestCase):
         with self.assertRaises(mod.InstallError):
             mod.prepare_audit_key_upgrade(root, plist, label)
         self.assertEqual(plist.read_bytes(), before)
+
+    def test_upgrade_refuses_external_key_without_moving_or_rotating(self):
+        root, plist, label = self.audit_upgrade_fixture()
+        key = self.root / "external.key"
+        key.write_text("a" * 64)
+        key.chmod(0o600)
+        data = plistlib.loads(plist.read_bytes())
+        data["EnvironmentVariables"][mod.AUDIT_KEY_ENV] = str(key)
+        plist.write_bytes(plistlib.dumps(data))
+        before = plist.read_bytes()
+        with self.assertRaisesRegex(mod.InstallError, "root-local"):
+            mod.prepare_audit_key_upgrade(root, plist, label)
+        self.assertEqual(plist.read_bytes(), before)
+        self.assertEqual(key.read_text(), "a" * 64)
 
     def test_upgrade_reuses_key_after_interruption_before_plist_publication(self):
         root, plist, label = self.audit_upgrade_fixture()

@@ -1798,6 +1798,18 @@ fn inspect_audit_fingerprint_key(path: Option<&Path>, checks: &mut Vec<DoctorChe
     push(checks, "audit_fingerprint_key_file", status, detail);
 }
 
+/// Local emergency capacity probe. No checkpoint opens, writes, backend calls,
+/// or network dispatch. The local operator supplies the configured state root.
+pub fn local_storage_observation(agent_state_dir: &Path) -> serde_json::Value {
+    let available = |path: &Path| fs2::available_space(path).ok();
+    serde_json::json!({
+        "source": "operator_local",
+        "state_available_bytes": available(agent_state_dir),
+        "temp_available_bytes": available(&std::env::temp_dir()),
+        "historical_execution_evidence": false,
+    })
+}
+
 fn inspect_storage_capacity(path: &Path, name: &str, checks: &mut Vec<DoctorCheck>) {
     let Some(existing) = nearest_existing_ancestor(path) else {
         push(checks, name, CheckStatus::Warning, "capacity_unavailable");

@@ -368,7 +368,14 @@ def prepare_audit_key_upgrade(root: Path, hub_plist: Path, expected_label: str) 
         configured = env[AUDIT_KEY_ENV]
         if not isinstance(configured, str):
             raise InstallError("audit fingerprint key configuration invalid")
-        validate_audit_key(Path(configured))
+        candidate = Path(configured)
+        # The reviewed packaged backup/restore only supports root-local
+        # authority references. Refuse unsupported external paths rather
+        # than silently rotate/move a configured key or break backup.
+        if (not candidate.is_absolute() or not candidate.is_relative_to(root)
+                or ".." in candidate.parts or candidate.resolve() != candidate):
+            raise InstallError("audit fingerprint key requires root-local operator migration")
+        validate_audit_key(candidate)
         return
     for directory in (root, root / "v2", root / "v2/secrets"):
         if not directory.is_dir() or directory.is_symlink():

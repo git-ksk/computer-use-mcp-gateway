@@ -267,6 +267,44 @@ impl RuntimeVerificationStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditKeyFileStatus {
+    ConfiguredFileValid,
+    ConfiguredFileMissing,
+    NotConfiguredOrUnavailable,
+    InvalidOrUnsafe,
+}
+
+impl AuditKeyFileStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ConfiguredFileValid => "configured_file_valid",
+            Self::ConfiguredFileMissing => "configured_file_missing",
+            Self::NotConfiguredOrUnavailable => "not_configured_or_unavailable",
+            Self::InvalidOrUnsafe => "invalid_or_unsafe",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalStoragePressure {
+    Normal,
+    Critical,
+    Unknown,
+}
+
+impl LocalStoragePressure {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Critical => "critical",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OperatorRuntimeSummary {
     pub package_version: String,
@@ -276,6 +314,11 @@ pub struct OperatorRuntimeSummary {
     pub runtime_pairing: RuntimePairingStatus,
     pub operator_tooling: OperatorToolingStatus,
     pub checkpoint_reader_compatibility: CheckpointReaderCompatibility,
+    /// Local configured file only; does not attest the live Hub key.
+    pub audit_key_file: AuditKeyFileStatus,
+    /// Current operator-local volume observations, not remote execution evidence.
+    pub local_agent_state_storage: LocalStoragePressure,
+    pub local_temp_storage: LocalStoragePressure,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -527,6 +570,14 @@ pub fn build_operator_status(
         runtime_pairing: doctor.runtime.runtime_pairing,
         operator_tooling: doctor.runtime.operator_tooling,
         checkpoint_reader_compatibility: doctor.runtime.checkpoint_reader_compatibility,
+        audit_key_file: match check_detail(doctor, "audit_fingerprint_key_file") {
+            Some("configured_file_valid") => AuditKeyFileStatus::ConfiguredFileValid,
+            Some("configured_file_missing") => AuditKeyFileStatus::ConfiguredFileMissing,
+            Some("invalid_or_unsafe") => AuditKeyFileStatus::InvalidOrUnsafe,
+            _ => AuditKeyFileStatus::NotConfiguredOrUnavailable,
+        },
+        local_agent_state_storage: local_storage_pressure(doctor, "agent_state_capacity"),
+        local_temp_storage: local_storage_pressure(doctor, "temp_capacity"),
     };
     let maintenance = summarize_maintenance(upgrade_input);
 
@@ -903,6 +954,23 @@ fn primary_operator_state(
     )
 }
 
+fn check_detail<'a>(doctor: &'a DoctorReport, name: &str) -> Option<&'a str> {
+    doctor
+        .checks
+        .iter()
+        .rev()
+        .find(|check| check.name == name)
+        .map(|check| check.detail.as_str())
+}
+
+fn local_storage_pressure(doctor: &DoctorReport, name: &str) -> LocalStoragePressure {
+    match check_detail(doctor, name) {
+        Some("critical_lt_64_mib") => LocalStoragePressure::Critical,
+        Some("available_ge_64_mib") => LocalStoragePressure::Normal,
+        _ => LocalStoragePressure::Unknown,
+    }
+}
+
 fn check_status(doctor: &DoctorReport, name: &str) -> Option<CheckStatus> {
     doctor
         .checks
@@ -941,6 +1009,9 @@ pub fn render_operator_status_text(report: &OperatorStatusReport) -> String {
             "Runtime pairing: {}\n",
             "Operator tooling: {}\n",
             "Checkpoint reader: {}\n",
+            "Audit key (configured file only): {}\n",
+            "Local Agent state storage: {}\n",
+            "Local temporary storage: {}\n",
             "Maintenance: {}\n",
             "Reason: {}\n",
             "Next action: {}"
@@ -963,6 +1034,9 @@ pub fn render_operator_status_text(report: &OperatorStatusReport) -> String {
         report.runtime.runtime_pairing.as_str(),
         report.runtime.operator_tooling.as_str(),
         report.runtime.checkpoint_reader_compatibility.as_str(),
+        report.runtime.audit_key_file.as_str(),
+        report.runtime.local_agent_state_storage.as_str(),
+        report.runtime.local_temp_storage.as_str(),
         report.maintenance.status.as_str(),
         report.primary_reason.as_str(),
         report.next_action.as_str(),
@@ -1237,6 +1311,53 @@ mod tests {
             OperatorReasonCode::PreviousOperationOutcomeUnknown
         );
         assert_eq!(report.next_action, OperatorNextAction::ReviewIncident);
+    }
+
+    #[test]
+    fn bounded_audit_and_local_storage_status_does_not_expose_raw_diagnostics() {
+        let mut doctor = healthy_doctor();
+        doctor.checks.push(check(
+            "audit_fingerprint_key_file",
+            CheckStatus::Ok,
+            "configured_file_valid",
+        ));
+        doctor.checks.push(check(
+            "agent_state_capacity",
+            CheckStatus::Warning,
+            "critical_lt_64_mib",
+        ));
+        doctor.checks.push(check(
+            "temp_capacity",
+            CheckStatus::Warning,
+            "private-path-marker",
+        ));
+        let report = build_operator_status(
+            &doctor,
+            HandoffStatusInput::NotConfigured,
+            UpgradeStatusInput::None,
+        );
+        assert_eq!(
+            report.runtime.audit_key_file,
+            AuditKeyFileStatus::ConfiguredFileValid
+        );
+        assert_eq!(
+            report.runtime.local_agent_state_storage,
+            LocalStoragePressure::Critical
+        );
+        assert_eq!(
+            report.runtime.local_temp_storage,
+            LocalStoragePressure::Unknown
+        );
+        assert!(
+            !serde_json::to_string(&report)
+                .unwrap()
+                .contains("private-path-marker")
+        );
+        assert!(
+            render_operator_status_text(&report)
+                .contains("Audit key (configured file only): configured_file_valid")
+        );
+        assert_eq!(report.overall, OperatorOverallStatus::Degraded);
     }
 
     #[test]

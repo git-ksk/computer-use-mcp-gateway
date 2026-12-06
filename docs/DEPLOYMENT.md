@@ -699,7 +699,7 @@ Effectful tools accept optional `operation_purpose`: `disk_capacity_check`, `rep
 ### v0.9.0 development candidate: terminal evidence reserve (#415)
 
 On macOS and Linux the Agent attempts to allocate a bounded, process-owned
-2 MiB reserve at startup when at least 64 MiB is available in its state
+8 MiB reserve at startup when at least 64 MiB is available in its state
 filesystem. The private file is unlinked before non-secret random bytes are
 written; actual allocated blocks are verified. The process releases the reserve
 only to retry a terminal checkpoint containing existing authoritative proof
@@ -732,3 +732,33 @@ observational labels, not authenticated historical proof. A change in capacity
 between observations is not a contradiction of historical execution evidence.
 The storage tool does not assert directory writability or diagnose inode
 exhaustion.
+
+#### Emergency local storage observation and acceptance boundary
+
+Remote `storage_capacity` uses the normal signed grant and durable replay
+barrier. Under complete state-volume exhaustion it may be unavailable even
+though the device is connected. Do not bypass those writes or retry an
+unknown effect. On the affected Mac, use
+`v2_doctor --storage-only --agent-state-dir <configured-agent-state-dir>`.
+This local-only probe reads capacity directly, opens no checkpoint, creates
+no files, and cannot authorize recovery. The JSON identifies the source as
+operator_local, reports unavailable values as null, and sets
+historical_execution_evidence=false. Its temp directory is that of the local
+operator process, which need not match a custom Agent environment.
+
+The unified status runtime object exposes bounded audit_key_file,
+local_agent_state_storage and local_temp_storage fields. The former checks
+the configured file, not the key in a live Hub process. The storage fields
+are current local diagnostic classes only. Packaged audit key references
+must be root-local, non-symlink paths for the supported backup/restore
+profile; an external custom key requires operator-controlled migration
+without automatic rotation.
+
+Physical fault acceptance uses a fresh disposable <=512 MiB mounted volume,
+never the host filesystem. On HFS+, real zero-free-byte exhaustion,
+terminal checkpoint retry, reserve depletion, and a dropped signed Shell
+result followed by Agent restart and real Hub reconciliation are tested.
+On APFS the filler reaches ENOSPC but a small checkpoint may still fit;
+direct success is distinct from a proven reserve retry. Complete remote
+observation under ENOSPC and arbitrary filesystem metadata exhaustion are
+not guaranteed. Preserve quarantine when proof cannot be persisted.

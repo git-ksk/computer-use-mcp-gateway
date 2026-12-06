@@ -2948,7 +2948,7 @@ impl ServerHandler for V2NorthboundMcp {
         let mut info = ServerInfo::default();
         info.capabilities = ServerCapabilities::builder().enable_tools().build();
         info.instructions = Some(
-            "Authenticated single-device V2 Hub. Device capabilities are authorized independently from OAuth scopes."
+            "Authenticated single-device V2 Hub. Device capabilities are authorized independently from OAuth scopes. Prefer storage_capacity (no arguments) for state/temp capacity checks when authorized; it is an observation, never historical proof. For effectful tools, provide optional operation_purpose from the advertised enum, e.g. repository_inspection, build_validation, test_execution or deployment_change. Never put secrets or command text in audit labels. Purpose is caller intent only, not authorization, execution proof or safe retry."
                 .into(),
         );
         info
@@ -7165,6 +7165,9 @@ mod tests {
                 runtime_pairing: RuntimePairingStatus::Compatible,
                 operator_tooling: OperatorToolingStatus::Compatible,
                 checkpoint_reader_compatibility: CheckpointReaderCompatibility::Compatible,
+                audit_key_file: crate::v2_operator_status::AuditKeyFileStatus::ConfiguredFileValid,
+                local_agent_state_storage: crate::v2_operator_status::LocalStoragePressure::Normal,
+                local_temp_storage: crate::v2_operator_status::LocalStoragePressure::Normal,
             },
             maintenance: MaintenanceSummary {
                 status: MaintenanceOperatorStatus::None,

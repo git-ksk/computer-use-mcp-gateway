@@ -1,6 +1,6 @@
 use clap::Parser;
 use computer_use_mcp_gateway::v2_doctor::{
-    DoctorConfig, default_single_mac_recovery_key_file, run_doctor,
+    DoctorConfig, default_single_mac_recovery_key_file, local_storage_observation, run_doctor,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -57,6 +57,9 @@ struct Args {
     /// Inspect the configured audit key file, not proof that the live Hub loaded it.
     #[arg(long, env = "CUMG_V2_AUDIT_FINGERPRINT_SECRET_FILE")]
     audit_fingerprint_secret_file: Option<PathBuf>,
+    /// Local capacity only; never dispatch or open checkpoints.
+    #[arg(long)]
+    storage_only: bool,
     #[arg(long)]
     json: bool,
 }
@@ -73,6 +76,20 @@ fn main() -> ExitCode {
     let root = args
         .install_root
         .unwrap_or_else(|| home.join("Library/Application Support/computer-use-mcp-gateway"));
+    if args.storage_only {
+        let state = args
+            .agent_state_dir
+            .unwrap_or_else(|| root.join("v2/state/agent"));
+        let observation = local_storage_observation(&state);
+        println!("{}", observation);
+        return if observation["state_available_bytes"].is_null()
+            || observation["temp_available_bytes"].is_null()
+        {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        };
+    }
     let run_root = args
         .run_root
         .unwrap_or_else(|| home.join("Library/Caches/cumg-v2"));

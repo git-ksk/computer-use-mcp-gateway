@@ -219,7 +219,7 @@ v0.9.0 開発候補の #419 は durable execution-safety schema v16 を導入し
 ### 終端証跡の予備領域（v0.9.0 開発候補、#415）
 
 macOS/Linux Agent は起動時に state filesystem の空きが 64 MiB 以上なら、
-2 MiB のプロセス専用予備領域の実割当を試みます。authoritative terminal
+8 MiB のプロセス専用予備領域の実割当を試みます。authoritative terminal
 proof の保存前に storage-full が発生した場合だけ領域を解放して保存を
 一度再試行します。操作の再実行や隔離解除は行いません。領域は一度限りで、
 起動時の容量不足・非対応 filesystem/platform では利用できません。
@@ -232,3 +232,13 @@ filesystem の空き bytes を返します。不明時は null、任意 path 指
 incident diagnostics では current_state の容量分類だけを観測情報として
 記録でき、過去の実行結果・隔離解除・replay の証明には使いません。
 live schema は control 13 / capability 9 に更新します。
+
+state filesystem の完全枯渇時は、遠隔 storage_capacity も grant/replay
+checkpoint の書き込みに失敗し得ます。認可や replay barrier を省略せず、
+対象 Mac で `v2_doctor --storage-only --agent-state-dir <configured-agent-state-dir>`
+を利用します。checkpoint を開かず、ファイル作成や操作実行を行わない
+local observation です。temp は診断プロセス自身の環境を参照し、Agent
+の custom temp と一致する保証はありません。統合 status の鍵診断は
+設定ファイルのみを検証し、live Hub の鍵を証明しません。
+パッケージの監査鍵は backup/restore 対応範囲内の root-local path とし、
+外部鍵の自動移動・rotation は行いません。
