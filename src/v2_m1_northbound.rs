@@ -1171,6 +1171,7 @@ struct NorthboundInteractionState {
     delta_baselines: std::collections::HashMap<InteractionContextId, WindowDeltaBaseline>,
     delta_key: ring::hmac::Key,
     // Metadata follows the existing context lifecycle.
+    observation_epoch: u64,
     native_observations: std::collections::HashMap<InteractionContextId, String>,
     browser_bindings: std::collections::HashMap<InteractionContextId, String>,
     expanding_scope: HashSet<InteractionContextId>,
@@ -1187,6 +1188,7 @@ impl NorthboundInteractionState {
                 .expect("static browser-ref limit is valid"),
             delta_baselines: std::collections::HashMap::new(),
             delta_key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &rand::random::<[u8; 32]>()),
+            observation_epoch: 0,
             native_observations: std::collections::HashMap::new(),
             browser_bindings: std::collections::HashMap::new(),
             expanding_scope: HashSet::new(),
@@ -1266,6 +1268,13 @@ impl NorthboundInteractionState {
             return Err(stale_native_ref_error());
         }
         Ok(())
+    }
+
+    fn sync_observation_epoch(&mut self, epoch: u64) {
+        if self.observation_epoch != epoch {
+            self.retire_device_ui_observations();
+            self.observation_epoch = epoch;
+        }
     }
 
     fn retire_device_ui_observations(&mut self) {
@@ -1707,6 +1716,7 @@ impl V2NorthboundMcp {
                 generation,
                 capabilities.revision,
             ));
+            state.sync_observation_epoch(self.hub.observation_epoch());
             let result = update(&mut state, generation, &capabilities, now_ms);
             (result, invalidated)
         };
@@ -3486,6 +3496,7 @@ impl V2NorthboundMcp {
         let retire_ui = command.retires_device_ui_observations();
         let pending = if interaction_binding.is_some() || retire_ui {
             let mut state = self.interactions.lock().await;
+            state.sync_observation_epoch(self.hub.observation_epoch());
             if let Some(binding) = interaction_binding {
                 let now_ms = unix_time_ms()
                     .map_err(|_| McpError::internal_error("System clock unavailable", None))?;
@@ -3550,14 +3561,17 @@ impl V2NorthboundMcp {
                     operation_id.clone(),
                     command,
                     metadata,
-                    expected_session,
-                    remote_handoff,
+                    crate::v2_m1_hub::GuardedCommandFence {
+                        session: expected_session,
+                        observation_epoch: state.observation_epoch,
+                        handoff: remote_handoff,
+                    },
                 )
                 .await;
-            if pending.is_ok() {
-                if retire_ui {
-                    state.retire_device_ui_observations();
-                }
+            if let Ok(accepted) = &pending {
+                // Use the epoch captured at insertion, not a later load
+                // which could hide another producer's intervening mutation.
+                state.sync_observation_epoch(accepted.observation_epoch);
                 if let Some(prepared) = browser {
                     state.record_browser_inbox(prepared, &operation_id);
                 }

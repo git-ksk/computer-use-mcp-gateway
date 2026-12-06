@@ -106,9 +106,11 @@ A new inspection retires earlier snapshot/action/content/continuation refs for t
 inbox acceptance. A page-owned dialog ref remains independent of mere document inspection;
 dialog inspection retires earlier dialog refs without retiring page refs. Mutations retire both
 page and dialog refs on the selected tab, including same-context aliases of its backend identity.
-In the shared northbound execution path, effectful native/browser commands (and other potentially
-UI-changing commands) conservatively retire observation-derived refs and pending observation
-publication identities across the device service, not just the selected tab or context.
+The shared Hub inbox observation epoch covers effectful native/browser commands and other
+potentially UI-changing commands, including direct Hub producers and Agent-owned Handoff
+control. Northbound registries synchronize this epoch before guarded admission and observation
+publication, retiring observation-derived refs and pending publication identities across
+services sharing the Hub, not just the selected tab or context.
 Different tabs remain independently inspectable, but require a fresh observation after a mutation.
 Existing target/tab locators remain bound to their context and must pass the provider's exact
 binding checks; stale bindings require explicit rebind. This does not grant new authority.

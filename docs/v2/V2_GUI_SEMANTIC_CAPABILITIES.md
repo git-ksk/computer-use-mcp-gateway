@@ -319,36 +319,43 @@ The same context identity accessor serves admission and cleanup ordering.
 
 ### Shared device observation retirement
 
-The common northbound execute_command path uses DeviceCommand's existing
-read-only classification to conservatively retire observation-derived
-authority after successful inbox insertion of effectful commands, whether
-or not they carry a context. Explicit scope expansion and private upload
-staging retain their existing local lifecycle rules. Native refs, browser
-page/dialog/continuation refs and unpublished observation identities are
-retired across the one device service, including other principals'
-contexts and other tabs. The effectful command's original ref was already
-checked under the same guard. Rejecting a request before insertion does
-not retire authority. No later failure restores it. Contexts, browser
-target/tab locators, unrelated transfer carriers and comparison-only
-delta digests remain; a fresh observation is required for element
-authority. No additional provider call or persistence is introduced.
+The Hub owns a process-local, monotonically advancing observation epoch.
+Every semantic inbox producer, including direct Hub and specialized
+managed-job/Playwright command submissions, shares the epoch. The
+existing read-only classification determines which commands retire
+observations; scope expansion and private upload staging retain local
+lifecycle rules. Agent-owned Handoff control requests other than
+status/admission also retire observations. These are conservative
+acceptance fences, not assertions that a device mutation occurred.
 
-This conservative scope is intentional: a window, tab, shell or file
-mutation may affect another application's observed state, and CUMG
-cannot infer independence from a target ID alone. It is not a physical
-state transaction. External Human/application changes, direct Hub
-producers and specialized managed-job/Playwright paths outside this
-northbound execution boundary are not covered by this increment;
-provider validation and existing safety fences remain necessary.
-Revisit the common boundary, including Handoff authority transitions,
-before final acceptance. Measure reinspection counts and lock/registry
-cost instead of claiming a speedup. Do not introduce per-tool fences
-or weakened authority checks to recover performance.
+Ordinary producers reserve inbox capacity before taking the live-session
+lock. Contextual producers use a nonblocking reserve under the existing
+interaction guard. The session, expected observation epoch (guarded
+commands), epoch advance and insertion are ordered under the same
+live-session lock; full inbox and stale fences refuse without advancing.
+No provider I/O, persistence or execution lane is added. An accepted
+request may still fail durable admission or execution; the epoch is not
+rolled back. Northbound registries synchronize lazily before observation
+publication and final guarded admission, using the actual epoch returned
+by successful insertion for the originating request. A concurrent
+publication may expose refs invalidated immediately afterward, but
+they cannot pass a subsequent guarded inbox epoch check.
 
-Remaining acceptance includes these external/shared-producer boundaries,
-dropped cleanup requests and reconnect behavior, deterministic full-path
-concurrency and phase-boundary Handoff tests, and real-browser/transfer
-regression.
+Native element/snapshot and browser page/dialog/continuation authority
+and unpublished observation identities are retired across services
+sharing this Hub. Contexts, target/tab locators subject to exact provider
+validation, unrelated file carriers and comparison-only delta digests
+survive. New element authority requires fresh observation. Reinspect
+counts and registry/lock costs are #432 measurement requirements.
+
+This is not a physical UI transaction, nor does it monitor asynchronous
+effects of already-running managed processes or outside applications.
+External Human changes and the acceptance-only legacy Handoff bridge
+outside the Hub inbox still require provider validation and existing
+authority fences; actual Agent-owned Handoff phase transitions,
+cancellation/reconnect and mixed-version behavior need integration
+acceptance. Cleanup request loss and real-browser/transfer regression
+remain open. No wire or persistent state schema change.
 
 ### Shared UI verification contract
 

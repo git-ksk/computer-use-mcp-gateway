@@ -1547,6 +1547,26 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
     let after_action = payload(both("inspect_window",json!({"context_id":ctx,"process_id":101,
         "window_id":88,"include_screenshot":false,"delta":{"base_snapshot_ref":patch["snapshot_ref"]}})).await?)?;
     assert_eq!(after_action["type"], "window_snapshot_delta");
+    // A producer outside the northbound service shares the Hub epoch.
+    // The isolated mock backend never touches the physical desktop.
+    handle
+        .start_command(DeviceCommand::PointerClick {
+            x: 20,
+            y: 30,
+            button: computer_use_mcp_gateway::v2_m0::PointerButton::Left,
+        })
+        .await?
+        .wait()
+        .await?;
+    assert_eq!(count(), 11);
+    let stale_direct = both(
+        "click",
+        json!({"context_id":ctx,"process_id":101,"window_id":88,
+        "element_ref":after_action["element_refs"][1]}),
+    )
+    .await?;
+    assert!(stale_direct.to_string().contains("ui_element_ref_stale"));
+    assert_eq!(count(), 11);
     payload(
         both(
             "close_interaction_context",
@@ -1564,7 +1584,7 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
     .await?;
     assert_eq!(ambiguous["result"]["isError"], true);
     assert!(ambiguous.to_string().contains(&ambiguous_id));
-    assert_eq!(count(), 11);
+    assert_eq!(count(), 12);
     assert_eq!(
         handle
             .desktop_quarantine()

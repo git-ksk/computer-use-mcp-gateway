@@ -244,25 +244,33 @@ backend_session_endedをtrueとする。semantic commandを再試行しない。
 
 ## 端末内の共通観測失効
 
-共通northbound execute_command経路では既存DeviceCommandのread-only分類を再利用し、
-effectful commandのinbox挿入成功時に、Context有無に関わらず端末service全体の
-観測由来権限を保守的に廃棄する。scope expansionとprivate upload stagingは
-従来の局所lifecycleを維持する。別principal/Context/tabを含むnative ref、
-browser page/dialog/continuation refと未公開観測IDを失効させる。
-実行対象refは同一guard内で先に検証済み。挿入前拒否時は廃棄せず、挿入後の失敗でも
-復活しない。Context、browser target/tab locator、無関係な転送carrier、
-比較専用delta digestは保持し、要素操作には新しい観測が必要。
-追加provider呼出し・永続化は行わない。
+Hubがprocess-localで単調増加するobservation epochを保持する。
+直接Hub・managed-job/Playwright等の特殊経路も含む全semantic inbox producerが共有し、
+既存DeviceCommandのread-only分類に従って変更可能な要求を受付時に失効対象とする。
+scope expansion・private upload stagingは局所lifecycleを維持。
+Agent-owned Handoffのstatus/admission以外の制御要求もepochを進める。
+これは保守的な受付fenceであり、物理mutationが起きたという証拠ではない。
 
-対象IDだけでは他画面に影響しないと証明できないため、この保守的な範囲を選ぶ。
-外部Human/application変化、直接Hub producer、共通execute_command外の
-managed-job/Playwright経路は今回の保証対象外。物理状態のtransactionではなく、
-既存provider検証・安全性fenceを維持する。Handoff authority transitionも含む
-共通境界の再確認、実機での再解析回数・lock/registry費用の測定を受入条件とする。
-速度のために機能別の失効処理や権限検証の緩和を追加しない。
+通常producerはlive-session lock外でinbox容量をreserveし、contextual producerは
+既存interaction guard内でnonblocking reserveを使う。session照合・guarded commandの
+expected epoch照合・epoch更新・挿入を同じlive-session lockで順序付ける。
+満杯や古いfenceの拒否ではepochを進めない。受付後の永続admission拒否・実行失敗でも
+復活させない。追加provider呼出し・永続化・実行レーンは不要。
+northboundは観測公開/最終受付前にepochを同期し、受付成功時は実際の挿入epochを使う。
+公開と別producerの変更が並行する場合、直後に失効したrefが応答に含まれ得るが、
+そのrefは次のguarded inbox受付を通過できない。
 
-これらの残る境界、cleanup要求喪失・再接続時の扱い、全経路の決定的な競合・
-phase boundary Handoff・実機browser/transfer回帰試験は引き続き受入条件とする。
+同じHubを共有するservice間のnative snapshot/element、browser page/dialog/continuation、
+未公開観測IDを廃棄し、Context・provider照合付きtarget/tab locator・無関係な転送carrier・
+比較専用delta digestは保持。要素権限には新しい観測が必要。
+再解析回数・registry/lock費用は#432実測条件とする。
+
+物理状態のtransactionではなく、既に動作中のmanaged processや外部applicationの
+非同期変化を監視するものではない。外部Human変化・Hub inbox外の受入専用legacy
+Handoff bridgeはprovider検証・既存権限fenceを維持する。
+Agent-owned Handoffの実際のphase transition、cancel/reconnect、mixed-version、
+cleanup要求喪失、実機browser/transfer回帰は引き続き受入条件。
+wire/永続schemaの変更はない。
 
 ## 共通UI検証契約
 
