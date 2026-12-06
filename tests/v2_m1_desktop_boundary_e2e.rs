@@ -640,6 +640,9 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
     std::fs::set_permissions(&agent_state, std::fs::Permissions::from_mode(0o700))?;
     let action_log = state_root.join("action-verify.jsonl");
     let delta_state = state_root.join("delta-state");
+    let cleanup_fixture = state_root.join("cleanup-fixture");
+    std::fs::create_dir(&cleanup_fixture)?;
+
     std::fs::write(&delta_state, "initial")?;
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/mock_mcp_backend.py");
 
@@ -716,6 +719,8 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
                     "96".into(),
                     "--delta-state-file".into(),
                     delta_state.to_string_lossy().into_owned(),
+                    "--cleanup-fixture-dir".into(),
+                    cleanup_fixture.to_string_lossy().into_owned(),
                 ],
                 backend_version: "1.0.0".into(),
                 platform: "test".into(),
@@ -819,6 +824,94 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
             .context("missing text")?;
         Ok(serde_json::from_str(text)?)
     };
+    // Exercise the real inbox -> durable queue -> Agent -> backend cleanup
+    // ordering with two accepted observations and an explicit close.
+    let closing = payload(rpc("open_interaction_context", json!({})).await?)?;
+    let closing_id = closing["context_id"]
+        .as_str()
+        .context("closing context")?
+        .to_owned();
+    let command = |window_id| DeviceCommand::InspectWindowContextual {
+        context_id: closing_id.clone(),
+        process_id: 101,
+        window_id,
+        query: None,
+        max_elements: 20,
+        max_depth: 5,
+        include_screenshot: false,
+    };
+    let owner = OperationOwner::local_hub();
+    let first = handle.start_command_as(owner.clone(), command(95)).await?;
+    tokio::time::timeout(E2E_EVENTUALLY, async {
+        while !std::fs::read_to_string(cleanup_fixture.join("events"))
+            .unwrap_or_default()
+            .contains("inspect-95")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("first observation did not enter fixture")?;
+    let second = handle.start_command_as(owner.clone(), command(94)).await?;
+    tokio::time::timeout(E2E_EVENTUALLY, async {
+        loop {
+            if handle
+                .operation_recovery_as(owner.clone(), &second.operation_id)
+                .await
+                .is_ok_and(|r| r.state == HubOperationState::Queued)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("second observation was not queued")?;
+    let close_task = tokio::spawn(rpc(
+        "close_interaction_context",
+        json!({"context_id":closing_id}),
+    ));
+    // The context's public authority closes immediately, before backend
+    // acknowledgement. A deliberately invalid observation cannot enqueue.
+    tokio::time::timeout(E2E_EVENTUALLY, async {
+        loop {
+            let probe = tokio::time::timeout(
+                Duration::from_millis(100),
+                rpc(
+                    "inspect_window",
+                    json!({"context_id":closing_id,"process_id":101,
+                "window_id":77,"include_screenshot":false}),
+                ),
+            )
+            .await;
+            let Ok(probe) = probe else {
+                continue;
+            };
+            let probe = probe?;
+            if probe.to_string().contains("interaction_context_stale") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    // The fixture remains blocked until explicitly released. Close must
+    // not acknowledge early. A short bounded interval exercises delivery.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!close_task.is_finished());
+    std::fs::write(cleanup_fixture.join("release"), "")?;
+    first.wait().await?;
+    second.wait().await?;
+    let closed = payload(tokio::time::timeout(E2E_EVENTUALLY, close_task).await???)?;
+    assert_eq!(closed["backend_session_ended"], true);
+    assert_eq!(
+        std::fs::read_to_string(cleanup_fixture.join("events"))?
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["inspect-95", "inspect-94", "end-session"]
+    );
+
     // Existing two-call path remains byte-shape compatible; new path returns the same
     // typed snapshot with one new context and no raw provider tokens.
     let opened = payload(rpc("open_interaction_context", json!({})).await?)?;

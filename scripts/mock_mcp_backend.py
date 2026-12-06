@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 PROTOCOL_VERSION = "2025-11-25"
@@ -32,6 +33,7 @@ ACTION_VERIFY_LOG: str | None = None
 FAIL_VERIFY_WINDOW_ID: int | None = None
 FAIL_ACTION_WINDOW_ID: int | None = None
 DELTA_STATE_FILE: str | None = None
+CLEANUP_FIXTURE_DIR: str | None = None
 ENDED_SESSIONS: set[str] = set()
 
 
@@ -49,6 +51,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--fail-verify-window-id", type=int)
     parser.add_argument("--fail-action-window-id", type=int)
     parser.add_argument("--delta-state-file")
+    parser.add_argument("--cleanup-fixture-dir")
     return parser.parse_args()
 
 
@@ -398,6 +401,18 @@ def handle_request(message: dict) -> None:
             return
         if name == "get_window_state":
             arguments = params.get("arguments") or {}
+            if CLEANUP_FIXTURE_DIR and arguments.get("window_id") in (94, 95):
+                root = Path(CLEANUP_FIXTURE_DIR)
+                window = arguments["window_id"]
+                with (root / "events").open("a", encoding="utf-8") as log:
+                    log.write(f"inspect-{window}\n")
+                if window == 95:
+                    deadline = time.monotonic() + 8
+                    while not (root / "release").exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    if not (root / "release").exists():
+                        result(request_id, {"content": [{"type": "text", "text": "fixture gate timeout"}], "isError": True})
+                        return
             if FAIL_INSPECT_WINDOW_ID is not None and arguments.get("window_id") == FAIL_INSPECT_WINDOW_ID:
                 result(request_id, {"content": [{"type": "text", "text": "fixture inspection refused"}], "isError": True})
                 return
@@ -524,6 +539,9 @@ def handle_request(message: dict) -> None:
                 return
             if name == "end_session" and isinstance(session, str):
                 ENDED_SESSIONS.add(session)
+                if CLEANUP_FIXTURE_DIR:
+                    with (Path(CLEANUP_FIXTURE_DIR) / "events").open("a", encoding="utf-8") as log:
+                        log.write("end-session\n")
             elif name == "start_session" and isinstance(session, str):
                 ENDED_SESSIONS.discard(session)
             touch(
@@ -660,7 +678,7 @@ def handle_notification(message: dict) -> None:
 def main() -> None:
     global CALL_MARKER, CANCEL_MARKER, ARGS_MARKER, SLOW_LIST_APPS, SLOW_TYPE_TEXT
     global FAIL_START_SESSION, FAIL_INSPECT_WINDOW_ID, VERIFY_MARKER
-    global ACTION_VERIFY_LOG, FAIL_VERIFY_WINDOW_ID, FAIL_ACTION_WINDOW_ID, DELTA_STATE_FILE
+    global ACTION_VERIFY_LOG, FAIL_VERIFY_WINDOW_ID, FAIL_ACTION_WINDOW_ID, DELTA_STATE_FILE, CLEANUP_FIXTURE_DIR
     args = parse_args()
     CALL_MARKER = args.call_marker
     CANCEL_MARKER = args.cancel_marker
@@ -674,6 +692,7 @@ def main() -> None:
     FAIL_VERIFY_WINDOW_ID = args.fail_verify_window_id
     FAIL_ACTION_WINDOW_ID = args.fail_action_window_id
     DELTA_STATE_FILE = args.delta_state_file
+    CLEANUP_FIXTURE_DIR = args.cleanup_fixture_dir
 
     for line in sys.stdin:
         line = line.strip()

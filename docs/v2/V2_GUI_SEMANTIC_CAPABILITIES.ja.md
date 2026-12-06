@@ -232,8 +232,18 @@ dialog観測はpage refを保持する。後続mutationは両方廃棄。最新�
 保守的な契約とする（1 bindの複数tabは維持、独立windowは別Context）。
 wire shapeは不変だが参照寿命の変更なので旧client/実機互換性の受入が必要。
 
-既存backend session cleanupと受付済みqueued commandの順序、別Context間および
-native/browser/provider間の状態変化、全経路の決定的な競合・phase boundary Handoff・
+Context closeは新規northbound権限を直ちに失効させるが、cancelではない。
+既存Hub inboxで先行Execute要求の後にcleanup controlを受け付け、
+同一Contextの永続pending command（native/browser/upload stagingを含む）が
+全てsettleするまでbackend session endを保留する。別Contextの全操作完了は
+要求せず、既存Agent実行レーンと署名付き終了ACKを再利用する。
+再認証・checkpoint rolloverもcleanup waiterをdrainするが、既存のsession寿命・
+通信障害境界に従う。live sessionあたりcleanup waiter上限128。
+過負荷・要求喪失・通信切断時はcleanup完了とみなさず、ACK確認時のみ
+backend_session_endedをtrueとする。semantic commandを再試行しない。
+
+別Context間およびnative/browser/provider間の状態変化、cleanup要求喪失・
+再接続時の扱い、全経路の決定的な競合・phase boundary Handoff・
 実機browser/transfer回帰試験は引き続き受入条件とする。
 
 ## 共通UI検証契約

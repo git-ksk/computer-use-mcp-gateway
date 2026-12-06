@@ -854,6 +854,32 @@ pub enum DeviceCommand {
 }
 
 impl DeviceCommand {
+    /// Shared context identity for admission and backend-session lifecycle ordering.
+    pub(crate) fn interaction_context_id(&self) -> Option<&str> {
+        match self {
+            Self::ScreenshotContextual { context_id }
+            | Self::InspectWindowContextual { context_id, .. }
+            | Self::VerifyUiStateContextual { context_id, .. }
+            | Self::MovePointer { context_id, .. }
+            | Self::SetUiValue { context_id, .. }
+            | Self::ExpandInteractionScope { context_id, .. } => Some(context_id.as_str()),
+            Self::PointerClickAdvanced { context_id, .. }
+            | Self::PointerDragAdvanced { context_id, .. }
+            | Self::TypeTextAdvanced { context_id, .. }
+            | Self::SetWindowFrame { context_id, .. }
+            | Self::InvokeMenu { context_id, .. }
+            | Self::KeyboardInput { context_id, .. }
+            | Self::Scroll { context_id, .. }
+            | Self::ClipboardRead { context_id, .. }
+            | Self::ClipboardWrite { context_id, .. }
+            | Self::PointerPosition { context_id }
+            | Self::CaptureRegion { context_id, .. } => context_id.as_deref(),
+            Self::StageBrowserUploadFile { context_id, .. } => Some(context_id.as_str()),
+            Self::Browser { command } => Some(command.context_id()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn ui_verification_contract(&self) -> Option<UiVerificationContract> {
         match self {
             Self::VerifyUiState {

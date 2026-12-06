@@ -1920,7 +1920,7 @@ impl V2NorthboundMcp {
                 "interaction_context_required",
             ));
         }
-        let context_id = command_interaction_context_id(&command).map(ToOwned::to_owned);
+        let context_id = command.interaction_context_id().map(ToOwned::to_owned);
         let Some(context_id) = context_id else {
             return Ok(PreparedContextualCommand {
                 command,
@@ -5054,29 +5054,6 @@ fn command_scoped_ui_element_ref_mut(
             element_ref,
             ..
         } => Some(((*process_id, *window_id), element_ref)),
-        _ => None,
-    }
-}
-
-fn command_interaction_context_id(command: &DeviceCommand) -> Option<&str> {
-    match command {
-        DeviceCommand::ScreenshotContextual { context_id }
-        | DeviceCommand::InspectWindowContextual { context_id, .. }
-        | DeviceCommand::VerifyUiStateContextual { context_id, .. }
-        | DeviceCommand::MovePointer { context_id, .. }
-        | DeviceCommand::SetUiValue { context_id, .. }
-        | DeviceCommand::ExpandInteractionScope { context_id, .. } => Some(context_id.as_str()),
-        DeviceCommand::PointerClickAdvanced { context_id, .. }
-        | DeviceCommand::PointerDragAdvanced { context_id, .. }
-        | DeviceCommand::TypeTextAdvanced { context_id, .. }
-        | DeviceCommand::SetWindowFrame { context_id, .. }
-        | DeviceCommand::InvokeMenu { context_id, .. }
-        | DeviceCommand::KeyboardInput { context_id, .. }
-        | DeviceCommand::Scroll { context_id, .. }
-        | DeviceCommand::ClipboardRead { context_id, .. }
-        | DeviceCommand::ClipboardWrite { context_id, .. }
-        | DeviceCommand::PointerPosition { context_id }
-        | DeviceCommand::CaptureRegion { context_id, .. } => context_id.as_deref(),
         _ => None,
     }
 }
@@ -9167,7 +9144,10 @@ mod tests {
             "RAW_CONTENT_REF_SECRET",
             "RAW_CONTINUATION_SECRET",
         ] {
-            assert!(!snapshot_wire.contains(secret), "leaked {secret}");
+            assert!(
+                !snapshot_wire.contains(secret),
+                "backend identity leaked in snapshot"
+            );
         }
         assert!(snapshot_wire.contains("ref_"));
 

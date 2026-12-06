@@ -82,6 +82,7 @@ use tonic::{Request, Response, Status, Streaming};
 use tracing::Instrument as _;
 
 const SESSION_QUEUE_DEPTH: usize = 16;
+const MAX_BACKEND_SESSION_END_WAITERS: usize = 128;
 const DEFAULT_GRANT_TTL_MS: u64 = 30_000;
 // Same-generation terminal receipts remain durable for retry/audit semantics, but
 // an indefinitely long Agent session would otherwise grow the Hub checkpoint up
@@ -426,6 +427,22 @@ enum HubRequest {
         context_id: String,
         reply: oneshot::Sender<Result<bool, HubCommandError>>,
     },
+}
+
+struct BackendSessionEndWaiter {
+    reply: oneshot::Sender<Result<bool, HubCommandError>>,
+    sent: bool,
+}
+
+/// An accepted contextual operation may still be in the durable Hub
+/// queue, even when no provider operation is currently running.
+fn backend_session_end_ready(
+    context_id: &str,
+    pending: &HashMap<String, PendingOperation>,
+) -> bool {
+    !pending
+        .values()
+        .any(|operation| operation.command.interaction_context_id() == Some(context_id))
 }
 
 struct PendingOperation {
@@ -995,10 +1012,8 @@ impl SingleDeviceHub {
             String,
             oneshot::Sender<Result<CancellationDisposition, HubCommandError>>,
         > = HashMap::new();
-        let mut backend_session_end_waiters: HashMap<
-            String,
-            oneshot::Sender<Result<bool, HubCommandError>>,
-        > = HashMap::new();
+        let mut backend_session_end_waiters: HashMap<String, BackendSessionEndWaiter> =
+            HashMap::new();
         let mut handoff_waiters: HashMap<
             String,
             oneshot::Sender<Result<RemoteHandoffResponseKind, HubCommandError>>,
@@ -1017,6 +1032,23 @@ impl SingleDeviceHub {
         let mut generation_rollover_requested = false;
 
         loop {
+            // All Execute requests ahead of EndBackendSession have been
+            // processed by this inbox. Wait for their durable pending entries
+            // to settle, including queued operations, before sending cleanup.
+            // Do not wait for cleanup acknowledgements inside this branch.
+            for (context_id, waiter) in &mut backend_session_end_waiters {
+                if !waiter.sent && backend_session_end_ready(context_id, &pending) {
+                    let remote = self.inner.material.hub_identity.backend_session_end(
+                        &hello,
+                        &challenge,
+                        self.inner.device_id.clone(),
+                        generation,
+                        context_id.clone(),
+                    )?;
+                    send_hub(&outbound, HubToAgent::BackendSessionEnd(remote)).await?;
+                    waiter.sent = true;
+                }
+            }
             if !generation_rollover_requested
                 && self.inner.last_checkpoint_bytes.load(Ordering::Acquire)
                     >= self.inner.config.checkpoint_generation_rollover_bytes
@@ -1048,7 +1080,10 @@ impl SingleDeviceHub {
                 );
                 return Ok(());
             }
-            if generation_rollover_requested && pending.is_empty() {
+            if generation_rollover_requested
+                && pending.is_empty()
+                && backend_session_end_waiters.is_empty()
+            {
                 tracing::info!(
                     event = "v2_checkpoint_generation_rollover",
                     device_id = %self.inner.device_id,
@@ -1361,15 +1396,13 @@ impl SingleDeviceHub {
                                 let _ = reply.send(Err(HubCommandError::Rejected));
                                 continue;
                             }
-                            let remote = self.inner.material.hub_identity.backend_session_end(
-                                &hello,
-                                &challenge,
-                                self.inner.device_id.clone(),
-                                generation,
-                                context_id.clone(),
-                            )?;
-                            backend_session_end_waiters.insert(context_id, reply);
-                            send_hub(&outbound, HubToAgent::BackendSessionEnd(remote)).await?;
+                            // Bound outstanding lifecycle controls as well as
+                            // semantic operations. No new execution lane.
+                            if backend_session_end_waiters.len() >= MAX_BACKEND_SESSION_END_WAITERS {
+                                let _ = reply.send(Err(HubCommandError::Busy));
+                                continue;
+                            }
+                            backend_session_end_waiters.insert(context_id, BackendSessionEndWaiter { reply, sent: false });
                         }
                     }
                 }
@@ -1440,13 +1473,13 @@ impl SingleDeviceHub {
                             if ack.device_generation != generation {
                                 return Err(HubServiceError::StaleSession);
                             }
-                            let Some(reply) = backend_session_end_waiters.remove(&ack.context_id) else {
+                            let Some(waiter) = backend_session_end_waiters.remove(&ack.context_id).filter(|waiter| waiter.sent) else {
                                 return Err(HubServiceError::UnexpectedMessage {
                                     expected: "backend_session_end_ack",
                                     got: "unmatched_backend_session_end_ack",
                                 });
                             };
-                            let _ = reply.send(Ok(ack.ended));
+                            let _ = waiter.reply.send(Ok(ack.ended));
                         }
                         AgentToHub::RecoveryAuthorization(authorization) => {
                             let disposition = self
@@ -5074,6 +5107,66 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(base.state_dir);
+    }
+
+    #[test]
+    fn backend_cleanup_waits_for_every_pending_contextual_command() {
+        use crate::v2_browser_runtime::BrowserBackendCommand;
+        let context = "ctx_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let other = "ctx_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let entry = |command| PendingOperation {
+            owner: OperationOwner::local_hub(),
+            command,
+            expected_semantic_constraint_snapshot: None,
+            handoff: None,
+            envelope: None,
+            reply: oneshot::channel().0,
+        };
+        let mut pending = HashMap::from([
+            (
+                "native".to_owned(),
+                entry(DeviceCommand::InspectWindowContextual {
+                    context_id: context.into(),
+                    process_id: 1,
+                    window_id: 2,
+                    query: None,
+                    max_elements: 2,
+                    max_depth: 2,
+                    include_screenshot: false,
+                }),
+            ),
+            (
+                "browser".to_owned(),
+                entry(DeviceCommand::Browser {
+                    command: BrowserBackendCommand::Bind {
+                        context_id: context.into(),
+                        process_id: 1,
+                        window_id: 2,
+                    },
+                }),
+            ),
+            (
+                "stage".to_owned(),
+                entry(DeviceCommand::StageBrowserUploadFile {
+                    context_id: context.into(),
+                    file_name: "fixture.txt".into(),
+                    data_base64: crate::v2_m0::BrowserUploadPayload::after_contract_validation(
+                        "YQ==".into(),
+                    ),
+                    expected_bytes: 1,
+                }),
+            ),
+            ("unrelated".to_owned(), entry(DeviceCommand::ScreenGeometry)),
+        ]);
+        assert!(backend_session_end_ready(other, &pending));
+        assert!(!backend_session_end_ready(context, &pending));
+        for id in ["native", "browser"] {
+            pending.remove(id);
+            assert!(!backend_session_end_ready(context, &pending));
+        }
+        pending.remove("stage");
+        assert!(backend_session_end_ready(context, &pending));
+        assert_eq!(pending.len(), 1);
     }
 
     #[tokio::test]

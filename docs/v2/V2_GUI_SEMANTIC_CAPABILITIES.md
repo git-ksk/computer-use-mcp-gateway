@@ -303,15 +303,24 @@ matching result in the live context. If it fails or the response is lost,
 close the context and open a fresh one; do not blindly replay expansion.
 
 This is an inbox linearization boundary, not a transaction over physical
-UI state. Already accepted commands still follow the existing Hub
-execution and recovery semantics; close is not cancellation. Remaining
-acceptance work includes ordering of backend-session cleanup versus
-already queued commands, cross-context/native/browser/provider state
-changes, deterministic full-path concurrency and phase-boundary Handoff
-tests. Browser commands now re-resolve the same authorized request at this
-boundary and retire affected tab refs/consume upload refs at acceptance;
-real-browser and transfer regression remain required. Do not infer these are
-resolved by native ref checks alone.
+UI state. Closing a context revokes new northbound authority immediately;
+close is not cancellation. The existing Hub inbox handles the cleanup
+control after preceding Execute requests. It defers backend-session end
+until no pending durable command for that context remains, including
+queued native commands, browser commands and upload staging. The existing
+Agent lane and signed cleanup acknowledgement still govern cleanup;
+unrelated contexts need not drain first. Reauthentication and checkpoint
+rollover drain outstanding cleanup waiters, subject to the existing
+session lifetime and transport failure boundaries. Outstanding controls
+are capped at 128 per live session. Overload, a lost request or transport
+failure is not proof of backend cleanup; only the acknowledged result
+sets backend_session_ended. No semantic command is retried.
+The same context identity accessor serves admission and cleanup ordering.
+
+Remaining acceptance includes cross-context/native/browser/provider
+state changes, dropped cleanup requests and reconnect behavior,
+deterministic full-path concurrency and phase-boundary Handoff tests,
+and real-browser/transfer regression.
 
 ### Shared UI verification contract
 
