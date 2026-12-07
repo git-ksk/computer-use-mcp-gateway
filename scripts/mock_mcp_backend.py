@@ -540,6 +540,16 @@ def handle_request(message: dict) -> None:
             if name == "end_session" and isinstance(session, str):
                 if CLEANUP_FIXTURE_DIR:
                     root = Path(CLEANUP_FIXTURE_DIR)
+                    drop_target = root / "drop-close-target"
+                    if drop_target.exists() and drop_target.read_text(encoding="utf-8") == session:
+                        (root / "drop-close-entered").touch()
+                        deadline = time.monotonic() + 8
+                        while not (root / "drop-close-release").exists() and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                        if not (root / "drop-close-release").exists():
+                            result(request_id, {"content": [{"type": "text", "text": "fixture gate timeout"}], "isError": True})
+                            return
+                        (root / "drop-close-ended").touch()
                     target = root / "retry-target"
                     if target.exists() and target.read_text(encoding="utf-8") == session:
                         first = root / "retry-first-failed"

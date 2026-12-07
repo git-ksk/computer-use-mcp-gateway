@@ -3216,6 +3216,17 @@ impl HubHandle {
             .map(|session| (session.generation, session.capabilities))
     }
 
+    /// Maintenance only: skip a busy durable registry rather than delay a
+    /// foreground request while holding the northbound interaction guard.
+    pub(crate) fn try_current_session_binding(&self) -> Option<(u64, CapabilityAdvertisement)> {
+        let persistent = self.inner.persistent.try_lock().ok()?;
+        persistent
+            .registry
+            .current_session(&self.inner.device_id)
+            .ok()
+            .map(|session| (session.generation, session.capabilities))
+    }
+
     pub async fn start_command(
         &self,
         command: DeviceCommand,

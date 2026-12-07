@@ -129,8 +129,8 @@ upload staging refにも同じ検証を適用する。Browser実行後の結果�
 
 ref公開後の端末状態変化は起こり得るため、後続の利用時にも既存検証・
 正確なcapability・session fenceを維持する。通信切断でContextが残る場合は
-既存の上限・遅延pruneによる有効期限を利用し、追加のバックグラウンドworkerや
-自動retryは導入しない。明示キャンセルはdispatch前と実行中に確認する。
+既存の上限・有効期限を利用し、registry単位のmaintenance loopでcaller非依存の
+cleanupを進める。semantic retryは導入しない。明示キャンセルはdispatch前と実行中に確認する。
 隔離TLS Hub/Agent統合試験で、解析完了後のHTTP応答喪失、Agent再接続、
 新旧Contextの並行要求、新世代での主体別上限枠の全回復、隔離なしを確認した。
 別の隔離Desktop境界試験で、バックエンド到達済みdragのAgent通信切断と所有者キャンセルを競合させ、再接続後もIndeterminate・隔離・再実行禁止が維持されることを確認した。Mac実機回帰は別途受入試験で検証する。
@@ -245,7 +245,7 @@ backend_session_endedをtrueとする。semantic commandを再試行しない。
 終了したContextのcleanup intentは既存northbound registryで保持し、
 HTTP要求の寿命に依存させない。受付はnonblocking、明示closeのACK待ちは最大30秒。
 期限切れ処理はbackend I/Oを待たず、明示closeもregistry lock外でwatch receiverを待つ。
-後続Context操作でACKを回収し、送信前の容量拒否は再受付する。
+Context操作とregistry maintenance loopでACKを回収し、送信前の容量拒否は再受付する。
 通信断・失敗ACKは同一generationでは未確認のまま保持する。
 新しい認証済みgenerationでは、同一の終了済みContext IDに限定して冪等なendを再受付可能。
 Hub inbox挿入時にgenerationを確認し、別Contextの権限を復活させない。
@@ -259,9 +259,28 @@ stateful adapterには同じ冪等なlifecycle契約を要求する。
 Agentの既存generation staging cleanupを維持し、世代変更だけで成功とはみなさず、
 署名付き成功ACKでのみ容量を解放する。semantic operationの再実行・quarantine解除は行わない。
 active/retired Context合計128件で新規Contextを拒否し、retired ID衝突も拒否する。
-process-localのfail-closed上限であり、永続化・自律的回復ではない。
-後続Context操作がなければpendingは残り得る。新世代でも回収失敗が続く場合は
-運用回復が必要。実provider lifecycle、caller喪失・resource実測は#437受入残作業。
+process-localのfail-closed上限であり、永続化による回復ではない。
+初回Context作成時にregistry単位のmaintenance loopを1つ開始し、Context/retiredが
+存在する間は1秒間隔で確認、空またはregistry破棄時に停止する。
+競合中のregistry/persistent lockは待たず、expiry・generation fencing・既存の
+bounded lifecycle control・ACK回収を後続MCP要求なしでも進める。
+Contextごとのtask、新規queue、永続化、強制再接続、semantic replayは追加しない。
+未確認が続く場合はlocal cleanup warningとprovider/stagingの健全性を調査し、
+先行作業のsettleとHandoff idleを確認して既存のAgent service-manager回復で
+新しい認証済みgenerationを取得する。義務破棄目的のHub再起動やquarantine解除は禁止。
+回復失敗時は拒否を維持して原因を調査する。process再起動時は既存provider TTLと
+staging起動時回収に依存する。認証済みAgent sessionの既定寿命は1時間であり、
+通常の再認証も新世代retryの機会となる。
+
+受入証拠：offline close futureをlocal retirement後・inbox挿入前に中断し、
+caller非依存のexpiry・ACK回収を確認。隔離HTTP/TLS Hub/Agent E2Eでは
+provider cleanup待ち中のHTTP caller喪失、別context受付、失効ref拒否、
+後続northbound要求なしの再接続後回収を確認。128件飽和fixtureはpositive ACKでのみ
+容量を解放し、100回のupload/download staging反復はrecord数・private directoryを
+ゼロに戻した。実MacのCua 0.19.3既存MCP socketへのlifecycle-only probeで32/32の
+exact inactive end、終了label拒否、冪等な再end、別session非干渉を確認。
+desktop action・本番Gateway更新なし。実機browser transfer統合、process crash/TTLの
+実時間、長期provider RSS、同条件throughputは未測定であり、既知の不具合とは区別する。
 
 
 ## 端末内の共通観測失効

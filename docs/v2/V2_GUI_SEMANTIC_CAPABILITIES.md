@@ -160,8 +160,8 @@ an effect is never replayed to obtain a replacement result.
 Refs can become stale after publication because the device can change at
 any time. Every later use still requires the existing validation, exact
 capability and session fences. Dropped transports remain subject to the
-existing bounded, lazily pruned context lifetime; no new background retry
-or cleanup worker is introduced. Explicit cancellation is checked before
+existing bounded context lifetime. One lazy-start, registry-owned maintenance
+loop advances lifecycle cleanup independently of callers, without replaying semantic work. Explicit cancellation is checked before
 dispatch and during execution. An isolated TLS Hub/Agent integration test now drops the HTTP response after
 a completed inspection, forces an Agent reconnect, concurrently requests an
 old and a new context, and verifies the entire new-generation owner quota
@@ -322,9 +322,8 @@ registry independently of the originating HTTP request. Pending control
 insertion is nonblocking; explicit close waits at most 30 seconds and
 otherwise reports backend_session_ended=false. Lazy expiry does not
 await backend I/O. A cloned watch receiver lets explicit close await
-signed acknowledgement without holding the registry lock. Subsequent
-context activity harvests the authoritative receiver and retries
-proven pre-dispatch capacity refusal. Lost delivery or a failed ACK
+signed acknowledgement without holding the registry lock. Context activity and the bounded registry maintenance loop harvest the
+authoritative receiver and retry proven pre-dispatch capacity refusal. Lost delivery or a failed ACK
 remains unconfirmed in the original generation. A later authenticated
 generation may resubmit the exact retired context's idempotent end
 control; the Hub checks the generation fence at inbox insertion.
@@ -342,11 +341,35 @@ is proof of successful cleanup; a positive signed ACK releases capacity.
 No semantic operation is replayed and quarantine is unchanged.
 Active and retired contexts share a 128-entry service bound; exhaustion
 rejects new contexts and allocation refuses retired-ID collisions.
-This is an in-memory, fail-closed bound, not durable or autonomous
-recovery: with no subsequent context activity pending requests may remain
-pending. Repeated failure remains bounded and requires operator recovery
-if a newer generation cannot reclaim the exact old context. A physical
-provider lifecycle and caller-loss/resource acceptance remain #437 work.
+This is an in-memory, fail-closed bound, not durable recovery. One maintenance
+loop starts on first context allocation, checks once per second while contexts
+or retired obligations exist, and stops when empty or the registry is dropped.
+It skips contended registry and persistent-state locks, prunes expiry and
+fences observed generations, submits only existing bounded lifecycle controls,
+and harvests ACKs without a subsequent MCP request. No per-context task,
+new queue, persistence, forced reconnect, or semantic replay is introduced.
+If cleanup stays unconfirmed, inspect the local cleanup warning and provider/
+staging health; after admitted work is settled and Handoff is idle, use the
+existing reviewed Agent service-manager recovery to obtain a fresh authenticated
+generation. Do not restart the Hub simply to discard obligations or clear
+quarantine. If recovery fails, keep the refusal and investigate the provider.
+A process restart still relies on the existing provider TTL and staging startup
+reclamation. The default authenticated Agent session lifetime is one hour,
+so ordinary reauthentication also provides a new-generation retry opportunity.
+
+Acceptance evidence: the offline close future is cancelled after local retirement
+and before inbox insertion; idle expiry and ACK harvesting proceed without a
+client. Isolated HTTP/TLS Hub/Agent E2E drops an HTTP close caller while provider
+cleanup is blocked and verifies independent admission, retired-ref refusal and
+recovery after reconnect with no intervening northbound requests. The 128-entry
+registry saturation fixture releases capacity only after positive ACKs, and
+100 upload/download staging cycles return record counts and private directories
+to zero. A physical Mac Cua 0.19.3 lifecycle-only probe through its existing
+MCP socket confirmed 32/32 exact inactive ends, ended-label refusal, idempotent
+re-end and an unaffected separate session. No desktop action or production
+Gateway update was made. This is not an integrated physical browser transfer,
+process-crash/TTL duration, long-duration provider RSS or matched throughput
+measurement; these remain acceptance evidence, not established defects.
 
 
 ### Shared device observation retirement

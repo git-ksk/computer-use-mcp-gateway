@@ -1140,6 +1140,7 @@ const MAX_DELTA_BASELINES: usize = 128;
 // Active contexts and unreclaimed obligations share this bound. Refuse
 // new contexts rather than forget a failed cleanup.
 const MAX_TRACKED_INTERACTION_CONTEXTS: usize = 128;
+const CONTEXT_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
 
 enum ContextCleanupState {
     Pending,
@@ -1185,6 +1186,7 @@ struct WindowDeltaRequest {
 struct NorthboundInteractionState {
     contexts: InteractionContextManager,
     retired: std::collections::HashMap<InteractionContextId, RetiredInteractionContext>,
+    maintenance_running: bool,
     refs: ScopedBackendRefRegistry,
     browser_refs: BrowserRefRegistry,
     delta_baselines: std::collections::HashMap<InteractionContextId, WindowDeltaBaseline>,
@@ -1201,6 +1203,7 @@ impl NorthboundInteractionState {
             contexts: InteractionContextManager::new(InteractionContextLimits::default())
                 .expect("static interaction-context limits are valid"),
             retired: std::collections::HashMap::new(),
+            maintenance_running: false,
             refs: ScopedBackendRefRegistry::new(DEFAULT_MAX_REFS_PER_CONTEXT)
                 .expect("static scoped-ref limit is valid"),
             browser_refs: BrowserRefRegistry::new(DEFAULT_MAX_BROWSER_REFS_PER_CONTEXT)
@@ -1791,6 +1794,44 @@ impl V2NorthboundMcp {
         }
     }
 
+    /// One lazy maintenance task per shared registry, not per context or call.
+    /// It never owns the registry across sleeps or awaits durable/backend I/O.
+    /// When empty it stops under the same guard used to create a context.
+    fn ensure_context_maintenance(&self, state: &mut NorthboundInteractionState) {
+        if state.maintenance_running {
+            return;
+        }
+        state.maintenance_running = true;
+        let registry = Arc::downgrade(&self.interactions);
+        let hub = self.hub.clone();
+        let coordinator = self.handoff_coordinator.as_ref().map(Arc::downgrade);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(CONTEXT_MAINTENANCE_INTERVAL).await;
+                let Some(registry) = registry.upgrade() else {
+                    return;
+                };
+                let Ok(mut state) = registry.try_lock() else {
+                    continue;
+                };
+                if let Ok(now_ms) = unix_time_ms() {
+                    state.prune_expired(now_ms);
+                }
+                // The read and fence are ordered under the interaction guard,
+                // just like foreground calls; never apply a stale sampled binding.
+                if let Some((generation, capabilities)) = hub.try_current_session_binding() {
+                    state.fence_live_binding(hub.device_id(), generation, capabilities.revision);
+                }
+                let coordinator = coordinator.as_ref().and_then(|weak| weak.upgrade());
+                state.poll_cleanup(&hub, coordinator.as_deref());
+                if state.contexts.is_empty() && state.retired.is_empty() {
+                    state.maintenance_running = false;
+                    return;
+                }
+            }
+        });
+    }
+
     async fn create_interaction_context(
         &self,
         principal: &AuthenticatedClientPrincipal,
@@ -1803,8 +1844,14 @@ impl V2NorthboundMcp {
                 ));
             }
             if !state.has_context_capacity() {
+                tracing::warn!(
+                    event = "v2_interaction_context_capacity_exhausted",
+                    active = state.contexts.len(),
+                    retired = state.retired.len(),
+                    "context capacity exhausted; close unused contexts or inspect unconfirmed cleanup",
+                );
                 return Err(semantic_refusal_error(
-                    "Interaction context capacity exhausted; unconfirmed cleanup requires recovery",
+                    "Interaction context capacity exhausted; close unused contexts or contact the operator",
                     "interaction_context_unavailable",
                 ));
             }
@@ -1832,6 +1879,7 @@ impl V2NorthboundMcp {
                     "interaction_context_unavailable",
                 ));
             }
+            self.ensure_context_maintenance(state);
             Ok(binding)
         })
         .await
@@ -11373,6 +11421,181 @@ mod tests {
         }
         assert!(!state.has_context_capacity());
         assert_eq!(state.retired.len(), MAX_TRACKED_INTERACTION_CONTEXTS);
+        // Saturation must not discard unconfirmed obligations; capacity is
+        // recovered only after positive ACKs, even if all callers are gone.
+        state.poll_cleanup_with(|_, _| Err(HubCommandError::Busy));
+        assert!(!state.has_context_capacity());
+        let mut senders = Vec::new();
+        state.poll_cleanup_with(|_, _| {
+            let (sender, receiver) = tokio::sync::watch::channel(None);
+            senders.push(sender);
+            Ok((4, receiver))
+        });
+        assert!(!state.has_context_capacity());
+        assert_eq!(senders.len(), MAX_TRACKED_INTERACTION_CONTEXTS);
+        for sender in senders {
+            sender.send(Some(Ok(true))).unwrap();
+        }
+        state.poll_cleanup_with(|_, _| panic!("confirmed cleanup must not replay"));
+        assert!(state.retired.is_empty());
+        assert!(state.has_context_capacity());
+    }
+
+    #[tokio::test]
+    async fn dropped_close_before_insertion_and_idle_expiry_retain_cleanup_without_client() {
+        use crate::{
+            v2_m0::{DeviceIdentity, GrantAuthority},
+            v2_m0_transport::HubIdentity,
+            v2_m1_hub::{HubProvisionedMaterial, HubServiceConfig, SingleDeviceHub},
+        };
+        let state_dir = temp_state_dir("offline-context-cleanup");
+        let device_identity = DeviceIdentity::generate();
+        let (_hub, handle) = SingleDeviceHub::new(
+            HubServiceConfig {
+                state_dir: state_dir.clone(),
+                heartbeat_timeout: Duration::from_secs(5),
+                max_agent_session_lifetime: Duration::from_secs(3600),
+                agent_session_reauth_drain: Duration::from_secs(30),
+                checkpoint_generation_rollover_bytes: 512 * 1024,
+                max_queued_per_device: 1,
+                max_agent_sessions: 2,
+                max_agent_session_starts_per_minute: 30,
+            },
+            HubProvisionedMaterial {
+                hub_identity: HubIdentity::generate(),
+                grant_signer: GrantAuthority::generate().into(),
+                device_verifier: device_identity.verifying_key(),
+                device_rotation: None,
+            },
+        )
+        .unwrap();
+        let device_id = handle.device_id().to_owned();
+        let service = V2NorthboundMcp::new(handle, ClientAuthorizationPolicy::default());
+        let principal = AuthenticatedClientPrincipal::new("https://auth.example", "alice").unwrap();
+        let (closing, expired) = {
+            let mut state = service.interactions.lock().await;
+            let now = unix_time_ms().unwrap();
+            let expired = state
+                .contexts
+                .open(
+                    &principal,
+                    &device_id,
+                    1,
+                    2,
+                    now - DEFAULT_CONTEXT_IDLE_TIMEOUT_MS - 1,
+                )
+                .unwrap();
+            // Keep the expiry case until the maintenance loop sees it.
+            // Opening at the earlier time avoids implicit pruning in open().
+            let closing = state
+                .contexts
+                .open(
+                    &principal,
+                    &device_id,
+                    1,
+                    2,
+                    now - DEFAULT_CONTEXT_IDLE_TIMEOUT_MS - 1,
+                )
+                .unwrap();
+            state
+                .contexts
+                .validate_and_touch(
+                    &closing.id,
+                    &principal,
+                    &device_id,
+                    1,
+                    2,
+                    now - DEFAULT_CONTEXT_IDLE_TIMEOUT_MS / 2,
+                )
+                .unwrap();
+            service.ensure_context_maintenance(&mut state);
+            (closing.id, expired.id)
+        };
+        let task = {
+            let service = service.clone();
+            let principal = principal.clone();
+            let closing = closing.clone();
+            tokio::spawn(async move {
+                service
+                    .close_interaction_context(&principal, closing.as_str())
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if service
+                    .interactions
+                    .lock()
+                    .await
+                    .retired
+                    .contains_key(&closing)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // No live Agent means no control can have been inserted. Abort the
+        // actual close future after local retirement and before insertion.
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if service
+                    .interactions
+                    .lock()
+                    .await
+                    .retired
+                    .contains_key(&expired)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        {
+            let mut state = service.interactions.lock().await;
+            assert!(state.contexts.is_empty());
+            assert_eq!(state.retired.len(), 2);
+            assert!(
+                state
+                    .retired
+                    .values()
+                    .all(|r| matches!(r.cleanup, ContextCleanupState::Pending))
+            );
+            // Positive completion is the only removal condition. Inject the
+            // existing watch outcome to verify worker shutdown when empty.
+            let mut senders = Vec::new();
+            state.poll_cleanup_with(|_, _| {
+                let (sender, receiver) = tokio::sync::watch::channel(None);
+                senders.push(sender);
+                Ok((2, receiver))
+            });
+            assert_eq!(senders.len(), 2);
+            for sender in senders {
+                sender.send(Some(Ok(true))).unwrap();
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let state = service.interactions.lock().await;
+                if !state.maintenance_running {
+                    assert!(state.retired.is_empty());
+                    break;
+                }
+                drop(state);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(service);
+        drop(_hub);
+        let _ = std::fs::remove_dir_all(state_dir);
     }
 
     #[test]

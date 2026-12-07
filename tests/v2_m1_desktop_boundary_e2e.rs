@@ -1037,6 +1037,71 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
         )
         .await?,
     )?;
+    // The HTTP caller can disappear after cleanup insertion and before ACK.
+    // Releasing the provider gate must complete the exact cleanup with no
+    // further northbound activity and no semantic replay.
+    let drop_context = payload(rpc("open_interaction_context", json!({})).await?)?;
+    let drop_id = drop_context["context_id"]
+        .as_str()
+        .context("drop context")?;
+    std::fs::write(cleanup_fixture.join("drop-close-target"), drop_id)?;
+    let dropped_close = tokio::spawn(rpc(
+        "close_interaction_context",
+        json!({"context_id":drop_id}),
+    ));
+    tokio::time::timeout(E2E_EVENTUALLY, async {
+        while !cleanup_fixture.join("drop-close-entered").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("close did not enter provider")?;
+    assert!(!dropped_close.is_finished());
+    // A context-only request must not wait for blocked provider cleanup.
+    let admission_started = std::time::Instant::now();
+    let unrelated = payload(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            rpc("open_interaction_context", json!({})),
+        )
+        .await??,
+    )?;
+    eprintln!(
+        "unrelated context admission during blocked cleanup: {:?}",
+        admission_started.elapsed()
+    );
+    dropped_close.abort();
+    assert!(dropped_close.await.unwrap_err().is_cancelled());
+    std::fs::write(cleanup_fixture.join("drop-close-release"), "")?;
+    tokio::time::timeout(E2E_EVENTUALLY, async {
+        while !cleanup_fixture.join("drop-close-ended").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("provider cleanup lost with HTTP caller")?;
+    let dropped_ref = rpc(
+        "inspect_window",
+        json!({"context_id":drop_id,"process_id":101,"window_id":77,"include_screenshot":false}),
+    )
+    .await?;
+    assert!(
+        dropped_ref
+            .to_string()
+            .contains("interaction_context_stale")
+    );
+
+    assert_eq!(
+        payload(
+            rpc(
+                "close_interaction_context",
+                json!({"context_id":unrelated["context_id"]})
+            )
+            .await?
+        )?["backend_session_ended"],
+        true
+    );
+
     // Fail an exact context's provider cleanup in this generation. A
     // later generation may reclaim only that retired identity.
     let retry_context = payload(rpc("open_interaction_context", json!({})).await?)?;
@@ -1102,6 +1167,15 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
     })
     .await
     .context("fixture Agent failed to reconnect")?;
+    // No northbound call after reconnect: the bounded registry maintenance
+    // must recover the exact retired identity on its own.
+    tokio::time::timeout(E2E_EVENTUALLY, async {
+        while !cleanup_fixture.join("retry-ended").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("retired cleanup not recovered autonomously after reconnect")?;
     let fresh = payload(
         rpc(
             "inspect_window",
@@ -1112,15 +1186,6 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
         .await?,
     )?;
     assert_eq!(fresh["device_generation"], generation);
-    tokio::time::timeout(E2E_EVENTUALLY, async {
-        while !cleanup_fixture.join("retry-ended").exists() {
-            // Normal context activity drives the bounded lifecycle inbox.
-            let probe = rpc("inspect_window", json!({"context_id":fresh["context_id"],"process_id":101,"window_id":77,"include_screenshot":false})).await?;
-            assert_eq!(payload(probe)?["type"], "window_snapshot");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        Ok::<(), anyhow::Error>(())
-    }).await.context("retired cleanup not recovered after reconnect")??;
     let retired_probe = rpc(
         "inspect_window",
         json!({"context_id":retry_id,"process_id":101,"window_id":77,"include_screenshot":false}),

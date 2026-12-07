@@ -1582,13 +1582,14 @@ mod tests {
     }
 
     #[test]
-    fn repeated_upload_context_lifecycle_plateaus_at_zero() {
+    fn repeated_transfer_context_lifecycle_plateaus_at_zero() {
         let state = root();
         fs::create_dir_all(&state).unwrap();
-        let broker = BrowserUploadStagingBroker::new(&state).unwrap();
+        let upload = BrowserUploadStagingBroker::new(&state).unwrap();
+        let download = BrowserDownloadStagingBroker::new(&state).unwrap();
         for index in 0..100 {
             let context = format!("ctx_{index:032x}");
-            broker
+            upload
                 .stage(
                     &context,
                     4,
@@ -1598,9 +1599,44 @@ mod tests {
                     3,
                 )
                 .unwrap();
-            broker.cleanup_context(&context).unwrap();
-            assert_eq!(broker.len(), 0);
+            let completed = download
+                .prepare(&context, 4, 9, "payload.bin", 3, false)
+                .unwrap();
+            fs::write(
+                Path::new(completed.canonical_root()).join("fixture"),
+                [1_u8, 2, 3],
+            )
+            .unwrap();
+            download
+                .finalize(completed.operation_handle(), &context, 4, 9, "fixture", 3)
+                .unwrap();
+            let pending = download
+                .prepare(&context, 4, 9, "pending.bin", 3, false)
+                .unwrap();
+            upload.cleanup_context(&context).unwrap();
+            download.cleanup_context(&context).unwrap();
+            assert_eq!(upload.len(), 0);
+            assert_eq!(download.pending_len(), 0);
+            assert_eq!(download.completed_len(), 0);
+            assert!(!Path::new(completed.canonical_root()).exists());
+            assert!(!Path::new(pending.canonical_root()).exists());
+            assert_eq!(
+                fs::read_dir(state.join("browser-upload-staging"))
+                    .unwrap()
+                    .count(),
+                0
+            );
+            assert_eq!(
+                fs::read_dir(state.join("browser-download-staging"))
+                    .unwrap()
+                    .count(),
+                0
+            );
         }
+        drop(upload);
+        drop(download);
+        assert!(!state.join("browser-upload-staging").exists());
+        assert!(!state.join("browser-download-staging").exists());
         let _ = fs::remove_dir_all(state);
     }
 
