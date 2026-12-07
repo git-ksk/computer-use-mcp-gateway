@@ -894,6 +894,8 @@ impl AgentService {
         let (operation_done_tx, mut operation_done_rx) = mpsc::channel::<OperationCompletion>(1);
         let mut active: Option<ActiveOperation> = None;
         let mut pending_backend_session_ends = VecDeque::<RemoteBackendSessionEnd>::new();
+        let mut cleanup_worker: Option<tokio::task::JoinHandle<(RemoteBackendSessionEnd, bool)>> =
+            None;
         let mut recovery_poll = tokio::time::interval(Duration::from_millis(250));
         recovery_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut reserve_rearm_worker: Option<tokio::task::JoinHandle<()>> = None;
@@ -902,7 +904,25 @@ impl AgentService {
 
         let session_result = async {
             loop {
+                if active.is_none() && cleanup_worker.is_none()
+                    && let Some(request) = pending_backend_session_ends.pop_front()
+                {
+                    let computer_use = self.computer_use.clone();
+                    let upload = self.browser_upload_staging.clone();
+                    let download = self.browser_download_staging.clone();
+                    cleanup_worker = Some(tokio::spawn(async move {
+                        let ended = reclaim_backend_session(&request.context_id, computer_use.as_ref(), upload, download).await;
+                        (request, ended)
+                    }));
+                }
                 tokio::select! {
+                completion = async { cleanup_worker.as_mut().expect("guarded cleanup worker").await }, if cleanup_worker.is_some() => {
+                    cleanup_worker = None;
+                    let (request, ended) = completion.map_err(|_| AgentServiceError::OperationWorkerClosed)?;
+                    let ack = build_remote_backend_session_ended(&self.material.device_identity, &hello, &challenge, &request, ended)
+                        .map_err(AgentServiceError::Protocol)?;
+                    send_agent(&outbound_tx, AgentToHub::BackendSessionEnded(ack)).await?;
+                }
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
                         terminate_active(
@@ -1198,16 +1218,7 @@ impl AgentService {
                             }
                         }
                     }
-                    drain_backend_session_ends(
-                        &mut pending_backend_session_ends,
-                        self.computer_use.as_ref(),
-                        &self.browser_upload_staging,
-                        &self.browser_download_staging,
-                        &self.material.device_identity,
-                        &hello,
-                        &challenge,
-                        &outbound_tx,
-                    ).await?;
+
                 }
                 _ = recovery_poll.tick() => {
                     if pending_recovery_request.is_none() {
@@ -1298,7 +1309,7 @@ impl AgentService {
                                 ));
                             }
                             let requires_idle = remote.request.requires_agent_idle();
-                            let response = if requires_idle && active.is_some() {
+                            let response = if requires_idle && (active.is_some() || cleanup_worker.is_some() || !pending_backend_session_ends.is_empty()) {
                                 RemoteHandoffResponseKind::Rejected {
                                     code: RemoteHandoffErrorCode::Rejected,
                                 }
@@ -1426,20 +1437,11 @@ impl AgentService {
                                     },
                                 ));
                             }
-                            pending_backend_session_ends.push_back(remote);
-                            if active.is_none() {
-                                drain_backend_session_ends(
-                                    &mut pending_backend_session_ends,
-                                    self.computer_use.as_ref(),
-                                    &self.browser_upload_staging,
-                                    &self.browser_download_staging,
-                                    &self.material.device_identity,
-                                    &hello,
-                                    &challenge,
-                                    &outbound_tx,
-                                )
-                                .await?;
+                            if pending_backend_session_ends.len() >= 128 {
+                                return Err(AgentServiceError::AgentBusy);
                             }
+                            pending_backend_session_ends.push_back(remote);
+
                         }
                         HubToAgent::Command(remote) => {
                             verify_remote_command(&hello, &challenge, &remote, &self.trusted_hub.verifier())
@@ -1456,7 +1458,7 @@ impl AgentService {
                                 trusted_clock.now_ms(),
                             ).map_err(AgentServiceError::Control)?;
                             self.persist_state()?;
-                            if active.is_some() {
+                            if active.is_some() || cleanup_worker.is_some() || !pending_backend_session_ends.is_empty() {
                                 return Err(AgentServiceError::AgentBusy);
                             }
                             let operation = OperationRef {
@@ -2249,6 +2251,15 @@ impl AgentService {
             }
         }
         }.await;
+
+        // A lifecycle worker may already have reached the provider. Join it
+        // before reconnect/shutdown and never send an ACK on a dead session.
+        // The Hub retains the exact obligation if no signed ACK was observed.
+        if let Some(worker) = cleanup_worker.take() {
+            let _ = worker
+                .await
+                .map_err(|_| AgentServiceError::OperationWorkerClosed)?;
+        }
 
         // No session exit path may orphan a process. Protocol errors, stream
         // errors, and policy failures are just as capable of tearing down the
@@ -3240,19 +3251,16 @@ async fn execute_computer_use_operation(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn drain_backend_session_ends(
-    pending: &mut VecDeque<RemoteBackendSessionEnd>,
+async fn reclaim_backend_session(
+    context_id: &str,
     computer_use: Option<&Arc<dyn ComputerUseBackendAdapter>>,
-    browser_upload_staging: &BrowserUploadStagingBroker,
-    browser_download_staging: &BrowserDownloadStagingBroker,
-    identity: &crate::v2_m0::DeviceIdentity,
-    hello: &AgentHello,
-    challenge: &HubChallenge,
-    outbound: &mpsc::Sender<crate::v2_m1_grpc::proto::AgentFrame>,
-) -> Result<(), AgentServiceError> {
-    while let Some(request) = pending.pop_front() {
-        let staging_ended = match browser_upload_staging.cleanup_context(&request.context_id) {
+    browser_upload_staging: BrowserUploadStagingBroker,
+    browser_download_staging: BrowserDownloadStagingBroker,
+) -> bool {
+    let staging_context = context_id.to_owned();
+    let (staging_ended, download_staging_ended) = tokio::task::spawn_blocking(move || {
+        let context_id = staging_context;
+        let staging_ended = match browser_upload_staging.cleanup_context(&context_id) {
             Ok(()) => true,
             Err(error) => {
                 tracing::warn!(
@@ -3264,40 +3272,38 @@ async fn drain_backend_session_ends(
                 false
             }
         };
-        let download_staging_ended =
-            match browser_download_staging.cleanup_context(&request.context_id) {
-                Ok(()) => true,
-                Err(error) => {
-                    tracing::warn!(
-                        event = "v2_browser_download_staging_cleanup_failed",
-                        outcome = "failed",
-                        error_code = error.safe_error_code(),
-                        "browser download staging cleanup failed without logging context identity"
-                    );
-                    false
-                }
-            };
-        let backend_ended = match computer_use {
-            Some(adapter) => match adapter.end_interaction_session(&request.context_id).await {
-                Ok(()) => true,
-                Err(error) => {
-                    tracing::warn!(
-                        event = "v2_backend_session_cleanup_failed",
-                        outcome = "failed",
-                        error_code = error.safe_error_code(),
-                        "backend interaction-session cleanup failed without logging context identity"
-                    );
-                    false
-                }
-            },
-            None => true,
+        let download_staging_ended = match browser_download_staging.cleanup_context(&context_id) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(
+                    event = "v2_browser_download_staging_cleanup_failed",
+                    outcome = "failed",
+                    error_code = error.safe_error_code(),
+                    "browser download staging cleanup failed without logging context identity"
+                );
+                false
+            }
         };
-        let ended = staging_ended && download_staging_ended && backend_ended;
-        let ack = build_remote_backend_session_ended(identity, hello, challenge, &request, ended)
-            .map_err(AgentServiceError::Protocol)?;
-        send_agent(outbound, AgentToHub::BackendSessionEnded(ack)).await?;
-    }
-    Ok(())
+        (staging_ended, download_staging_ended)
+    })
+    .await
+    .unwrap_or((false, false));
+    let backend_ended = match computer_use {
+        Some(adapter) => match adapter.end_interaction_session(context_id).await {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(
+                    event = "v2_backend_session_cleanup_failed",
+                    outcome = "failed",
+                    error_code = error.safe_error_code(),
+                    "backend interaction-session cleanup failed without logging context identity"
+                );
+                false
+            }
+        },
+        None => true,
+    };
+    staging_ended && download_staging_ended && backend_ended
 }
 
 fn unexpected_hub_message(expected: &'static str, message: &HubToAgent) -> AgentServiceError {

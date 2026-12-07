@@ -1070,9 +1070,78 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
         "unrelated context admission during blocked cleanup: {:?}",
         admission_started.elapsed()
     );
+    let cleanup_generation = handle
+        .current_generation()
+        .await
+        .context("cleanup generation")?;
+    let make_unrelated = || DeviceCommand::InspectWindowContextual {
+        context_id: unrelated["context_id"].as_str().unwrap().to_owned(),
+        process_id: 101,
+        window_id: 77,
+        query: None,
+        max_elements: 20,
+        max_depth: 5,
+        include_screenshot: false,
+    };
+    let waiting = handle
+        .start_command_as(owner.clone(), make_unrelated())
+        .await?;
+    let following = handle
+        .start_command_as(owner.clone(), make_unrelated())
+        .await?;
+    tokio::time::timeout(E2E_EVENTUALLY, async {
+        loop {
+            if handle
+                .operation_recovery_as(owner.clone(), &waiting.operation_id)
+                .await
+                .is_ok_and(|r| r.state == HubOperationState::ActiveNotDispatched)
+                && handle
+                    .operation_recovery_as(owner.clone(), &following.operation_id)
+                    .await
+                    .is_ok_and(|r| r.state == HubOperationState::Queued)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("cleanup must hold the original durable execution lane")?;
+    // Exceed both Agent ACK and Hub heartbeat deadlines. The provider
+    // is still blocked; no semantic grant/dispatch may cross the lane.
+    tokio::time::sleep(E2E_HEARTBEAT_TIMEOUT + Duration::from_millis(500)).await;
+    assert_eq!(handle.current_generation().await, Some(cleanup_generation));
+    assert!(!cleanup_fixture.join("drop-close-ended").exists());
+    assert_eq!(
+        handle
+            .operation_recovery_as(owner.clone(), &waiting.operation_id)
+            .await?
+            .state,
+        HubOperationState::ActiveNotDispatched
+    );
+    assert_eq!(
+        handle
+            .cancel_as(owner.clone(), &waiting.operation_id)
+            .await?,
+        CancellationDisposition::CancelledBeforeExecution
+    );
+    assert!(matches!(
+        waiting.wait().await,
+        Err(HubCommandError::CancelledBeforeDispatch)
+    ));
+    assert_eq!(
+        handle
+            .operation_recovery_as(owner.clone(), &following.operation_id)
+            .await?
+            .state,
+        HubOperationState::ActiveNotDispatched
+    );
     dropped_close.abort();
     assert!(dropped_close.await.unwrap_err().is_cancelled());
     std::fs::write(cleanup_fixture.join("drop-close-release"), "")?;
+    tokio::time::timeout(E2E_EVENTUALLY, following.wait()).await??;
+    assert_eq!(handle.current_generation().await, Some(cleanup_generation));
+    assert!(handle.desktop_quarantine().await.is_none());
     tokio::time::timeout(E2E_EVENTUALLY, async {
         while !cleanup_fixture.join("drop-close-ended").exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1235,6 +1304,237 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
         )?;
     }
     assert!(handle.desktop_quarantine().await.is_none());
+
+    // Lose the Agent stream while the exact cleanup worker is in-flight.
+    // Its provider work must settle before a fresh generation is opened,
+    // and the Hub must recover the lost ACK rather than assume completion.
+    for marker in [
+        "drop-close-entered",
+        "drop-close-release",
+        "drop-close-ended",
+    ] {
+        std::fs::remove_file(cleanup_fixture.join(marker))?;
+    }
+    let interrupted = payload(rpc("open_interaction_context", json!({})).await?)?;
+    let interrupted_id = interrupted["context_id"]
+        .as_str()
+        .context("interrupted context")?;
+    std::fs::write(cleanup_fixture.join("drop-close-target"), interrupted_id)?;
+    let interrupted_close = tokio::spawn(rpc(
+        "close_interaction_context",
+        json!({"context_id":interrupted_id}),
+    ));
+    tokio::time::timeout(E2E_EVENTUALLY, async {
+        while !cleanup_fixture.join("drop-close-entered").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let interrupted_generation = handle
+        .current_generation()
+        .await
+        .context("interrupted generation")?;
+    assert!(handle.close_live_session_for_shutdown().await);
+    tokio::time::timeout(E2E_EVENTUALLY, async {
+        while handle.is_online().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !handle.is_online().await,
+        "cleanup worker must join before reconnect"
+    );
+    std::fs::write(cleanup_fixture.join("drop-close-release"), "")?;
+    assert_eq!(
+        payload(tokio::time::timeout(E2E_EVENTUALLY, interrupted_close).await???)?["backend_session_ended"],
+        false
+    );
+    tokio::time::timeout(E2E_EVENTUALLY, async {
+        loop {
+            if handle
+                .current_generation()
+                .await
+                .is_some_and(|g| g > interrupted_generation)
+                && std::fs::read_to_string(cleanup_fixture.join("drop-close-ended"))
+                    .unwrap_or_default()
+                    .lines()
+                    .count()
+                    == 2
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("lost cleanup ACK must recover exactly once after reconnect")?;
+    assert!(handle.desktop_quarantine().await.is_none());
+
+    // Delay an actual northbound Handoff admission decision across close.
+    // The provider is a deterministic authority fixture, not a real Human session.
+    use computer_use_mcp_gateway::{
+        v2_handoff_coordinator::{
+            HandoffCoordinator, HandoffOperatorControlError, HandoffSessionFence,
+        },
+        v2_operator_handoff::{
+            AgentAuthorityDecision, AgentAuthorityRequest, OperatorHandoffAuthority,
+            OperatorHandoffError, VerificationReport,
+        },
+    };
+    struct DelayedAuthority {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+    #[async_trait::async_trait]
+    impl OperatorHandoffAuthority for DelayedAuthority {
+        async fn admit_agent(
+            &self,
+            request: AgentAuthorityRequest,
+        ) -> std::result::Result<AgentAuthorityDecision, OperatorHandoffError> {
+            if request
+                .exact_window
+                .as_ref()
+                .is_some_and(|window| window.window_id == 93)
+            {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(AgentAuthorityDecision::Allow)
+        }
+        async fn report_verification(
+            &self,
+            _: VerificationReport,
+        ) -> std::result::Result<(), OperatorHandoffError> {
+            Ok(())
+        }
+    }
+    let authority = std::sync::Arc::new(DelayedAuthority {
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let coordinator = std::sync::Arc::new(HandoffCoordinator::new(authority.clone()));
+    let proxy = TrustedProxyConfig::new(
+        "https://hub.example/mcp",
+        "https://access.example",
+        "handoff-race",
+    )?;
+    let mut policy = ClientAuthorizationPolicy::default();
+    policy.allow_device_capability(
+        proxy.principal(),
+        handle.device_id(),
+        DeviceCapability::InspectWindow,
+    );
+    policy.allow_device_capability(
+        proxy.principal(),
+        handle.device_id(),
+        DeviceCapability::DesktopScope,
+    );
+    let race_router = build_trusted_proxy_router(
+        V2NorthboundMcp::new(handle.clone(), policy).with_handoff_coordinator(coordinator.clone()),
+        proxy,
+    );
+    let race_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let race_endpoint = format!("http://{}/mcp", race_listener.local_addr()?);
+    let race_server = tokio::spawn(async move { axum::serve(race_listener, race_router).await });
+    let race_rpc = |name, args| rpc_at(race_endpoint.clone(), name, args);
+    let old = payload(race_rpc("open_interaction_context", json!({})).await?)?;
+    let session = Some(HandoffSessionFence {
+        generation: old["device_generation"].as_u64().unwrap(),
+        capability_revision: old["capability_revision"].as_u64().unwrap(),
+    });
+    let stale_admission = tokio::spawn(race_rpc(
+        "inspect_window",
+        json!({"context_id":old["context_id"],"process_id":101,"window_id":93,"include_screenshot":false}),
+    ));
+    tokio::time::timeout(E2E_EVENTUALLY, authority.entered.notified()).await?;
+    assert!(
+        coordinator
+            .issue_operator_context_handle(false, session)
+            .is_ok()
+    );
+    assert_eq!(
+        payload(
+            race_rpc(
+                "close_interaction_context",
+                json!({"context_id":old["context_id"]})
+            )
+            .await?
+        )?["backend_session_ended"],
+        true
+    );
+    assert_eq!(
+        coordinator.issue_operator_context_handle(false, session),
+        Err(HandoffOperatorControlError::NoFreshExactWindow)
+    );
+    assert_eq!(
+        coordinator.issue_operator_context_handle(true, session),
+        Err(HandoffOperatorControlError::NoFreshExactWindow)
+    );
+    let newer = payload(race_rpc("open_interaction_context", json!({})).await?)?;
+    payload(race_rpc("inspect_window", json!({"context_id":newer["context_id"],"process_id":101,"window_id":77,"include_screenshot":false})).await?)?;
+    let observed = coordinator.issue_operator_context_handle(false, session)?;
+    let admitted = coordinator.issue_operator_context_handle(true, session)?;
+    authority.release.notify_one();
+    let stale_admission = tokio::time::timeout(E2E_EVENTUALLY, stale_admission).await???;
+    assert!(
+        stale_admission
+            .to_string()
+            .contains("interaction_context_stale")
+    );
+    assert_eq!(
+        coordinator.issue_operator_context_handle(false, session)?,
+        observed
+    );
+    assert_eq!(
+        coordinator.issue_operator_context_handle(true, session)?,
+        admitted
+    );
+    assert_eq!(
+        payload(
+            race_rpc(
+                "close_interaction_context",
+                json!({"context_id":newer["context_id"]})
+            )
+            .await?
+        )?["backend_session_ended"],
+        true
+    );
+    assert_eq!(
+        coordinator.issue_operator_context_handle(true, session),
+        Err(HandoffOperatorControlError::NoFreshExactWindow)
+    );
+    let expanding = payload(race_rpc("open_interaction_context", json!({})).await?)?;
+    payload(race_rpc("inspect_window", json!({"context_id":expanding["context_id"],"process_id":101,"window_id":77,"include_screenshot":false})).await?)?;
+    assert!(
+        coordinator
+            .issue_operator_context_handle(true, session)
+            .is_ok()
+    );
+    payload(
+        race_rpc(
+            "expand_interaction_scope",
+            json!({"context_id":expanding["context_id"],"reason":"fixture scope expansion"}),
+        )
+        .await?,
+    )?;
+    assert_eq!(
+        coordinator.issue_operator_context_handle(false, session),
+        Err(HandoffOperatorControlError::NoFreshExactWindow)
+    );
+    assert_eq!(
+        coordinator.issue_operator_context_handle(true, session),
+        Err(HandoffOperatorControlError::NoFreshExactWindow)
+    );
+    payload(
+        race_rpc(
+            "close_interaction_context",
+            json!({"context_id":expanding["context_id"]}),
+        )
+        .await?,
+    )?;
+    race_server.abort();
 
     // Separate principals with independently assigned capabilities; the
     // fixture's HTTP trust boundary is unchanged.

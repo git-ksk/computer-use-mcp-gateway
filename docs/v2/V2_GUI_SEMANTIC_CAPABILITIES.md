@@ -308,14 +308,36 @@ close is not cancellation. The existing Hub inbox handles the cleanup
 control after preceding Execute requests. It defers backend-session end
 until no pending durable command for that context remains, including
 queued native commands, browser commands and upload staging. The existing
-Agent lane and signed cleanup acknowledgement still govern cleanup;
-unrelated contexts need not drain first. Reauthentication and checkpoint
+Agent lane and signed cleanup acknowledgement still govern cleanup.
+The Hub sends one eligible cleanup at an idle execution boundary, alternating
+with eligible semantic dispatch when both are available; unrelated queued
+operations need not all drain first. A promoted semantic operation remains
+durably ActiveNotDispatched until the cleanup ACK, so cancellation remains
+pre-dispatch and no extra semantic queue or grant is created. The Agent runs
+one joined cleanup worker, including blocking staging I/O, while its signed
+heartbeat/control loop continues; it refuses overlapping semantic dispatch
+and idle-required Handoff control. On stream exit it joins the existing worker
+before reconnect or shutdown, never fabricating an ACK for a dead session.
+Paired Hub/Agent upgrade and rollback are required; a mixed-version sender
+that violates the single-lane ordering can be refused rather than execute
+concurrently. Reauthentication and checkpoint
 rollover drain outstanding cleanup waiters, subject to the existing
 session lifetime and transport failure boundaries. Outstanding controls
 are capped at 128 per live session. Overload, a lost request or transport
 failure is not proof of backend cleanup; only the acknowledged result
 sets backend_session_ended. No semantic command is retried.
 The same context identity accessor serves admission and cleanup ordering.
+Handoff observed selection is published under the existing northbound context
+guard before remote admission, and admitted selection only after rechecking
+the same live generation, capability revision, ownership, lifetime and scope
+under that guard. Close, expiry and generation/revision fences invalidate both
+selections; scope expansion also invalidates window selections at inbox
+insertion. A late allow response cannot recreate a retired selection or
+overwrite a fresh unrelated selection. No lock is held across remote admission.
+Retirement is not a cancellation or quarantine resolution. An operator
+control that has already copied a valid selection before invalidation is a
+separate selection-to-inbox ordering boundary; the late-admission regression
+does not establish that boundary.
 
 Retired contexts now retain cleanup intent in the existing northbound
 registry independently of the originating HTTP request. Pending control
@@ -361,7 +383,16 @@ Acceptance evidence: the offline close future is cancelled after local retiremen
 and before inbox insertion; idle expiry and ACK harvesting proceed without a
 client. Isolated HTTP/TLS Hub/Agent E2E drops an HTTP close caller while provider
 cleanup is blocked and verifies independent admission, retired-ref refusal and
-recovery after reconnect with no intervening northbound requests. The 128-entry
+recovery after reconnect with no intervening northbound requests. A blocked
+provider cleanup exceeds the fixture's five-second heartbeat timeout by
+at least 500 ms while the same Agent generation remains live, unrelated
+semantic work is durably waiting, pre-dispatch cancellation succeeds, and its
+successor executes only after cleanup. A delayed Handoff allow response after
+context close cannot publish either retired selection or replace the new
+context's opaque handles; scope expansion clears both selections. Stream loss
+while cleanup is in-flight waits for that worker before reconnect, then
+resubmits the exact retired identity in the new generation after a lost ACK.
+The 128-entry
 registry saturation fixture releases capacity only after positive ACKs, and
 100 upload/download staging cycles return record counts and private directories
 to zero. A physical Mac Cua 0.19.3 lifecycle-only probe through its existing

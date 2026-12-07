@@ -543,13 +543,14 @@ def handle_request(message: dict) -> None:
                     drop_target = root / "drop-close-target"
                     if drop_target.exists() and drop_target.read_text(encoding="utf-8") == session:
                         (root / "drop-close-entered").touch()
-                        deadline = time.monotonic() + 8
+                        deadline = time.monotonic() + 20
                         while not (root / "drop-close-release").exists() and time.monotonic() < deadline:
                             time.sleep(0.01)
                         if not (root / "drop-close-release").exists():
                             result(request_id, {"content": [{"type": "text", "text": "fixture gate timeout"}], "isError": True})
                             return
-                        (root / "drop-close-ended").touch()
+                        with (root / "drop-close-ended").open("a", encoding="utf-8") as log:
+                            log.write("end\n")
                     target = root / "retry-target"
                     if target.exists() and target.read_text(encoding="utf-8") == session:
                         first = root / "retry-first-failed"

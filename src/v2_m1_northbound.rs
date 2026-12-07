@@ -3471,28 +3471,75 @@ impl V2NorthboundMcp {
         if !coordinator.protects_agent_command(command) {
             return Ok(None);
         }
-        let (generation, capabilities) = self
-            .hub
-            .current_session_binding()
-            .await
-            .ok_or_else(|| McpError::invalid_request("Agent is offline", None))?;
-        coordinator
-            .admit_agent_with_context_valid_for(
+        let prepared = if let Some(binding) = interaction_binding {
+            self.with_live_interactions(|state, generation, capabilities, now_ms| {
+                if generation != binding.device_generation
+                    || capabilities.revision != binding.capability_revision
+                {
+                    return Err(stale_context_error());
+                }
+                state.validate_inbox_binding(principal, binding, now_ms)?;
+                Ok(coordinator.prepare_admission(
+                    principal,
+                    self.hub.device_id(),
+                    generation,
+                    capabilities.revision,
+                    command,
+                    handoff_context_valid_for(binding),
+                ))
+            })
+            .await?
+        } else {
+            let (generation, capabilities) = self
+                .hub
+                .current_session_binding()
+                .await
+                .ok_or_else(|| McpError::invalid_request("Agent is offline", None))?;
+            coordinator.prepare_admission(
                 principal,
                 self.hub.device_id(),
                 generation,
                 capabilities.revision,
                 command,
-                interaction_binding.and_then(handoff_context_valid_for),
+                None,
             )
-            .await
-            .map_err(|error| match error {
-                HandoffCoordinatorError::AuthoritySuspended => McpError::invalid_request(
-                    "Agent authority is suspended by an active operator handoff",
-                    None,
-                ),
-                _ => McpError::invalid_request("Operator handoff coordinator unavailable", None),
+        };
+        let Some(prepared) = prepared else {
+            return Ok(None);
+        };
+        let admission =
+            coordinator
+                .resolve_admission(prepared)
+                .await
+                .map_err(|error| match error {
+                    HandoffCoordinatorError::AuthoritySuspended => McpError::invalid_request(
+                        "Agent authority is suspended by an active operator handoff",
+                        None,
+                    ),
+                    _ => {
+                        McpError::invalid_request("Operator handoff coordinator unavailable", None)
+                    }
+                })?;
+        if let Some(binding) = interaction_binding {
+            // The asynchronous provider decision cannot recreate an observed
+            // or admitted selection after close, expiry, or generation change.
+            self.with_live_interactions(|state, generation, capabilities, now_ms| {
+                if generation != binding.device_generation
+                    || capabilities.revision != binding.capability_revision
+                {
+                    return Err(stale_context_error());
+                }
+                state.validate_inbox_binding(principal, binding, now_ms)?;
+                coordinator
+                    .publish_admitted_selection(&admission, handoff_context_valid_for(binding));
+                Ok(())
             })
+            .await?;
+        } else {
+            // No contextual window exists on this path.
+            debug_assert!(admission.binding.surface.is_none());
+        }
+        Ok(Some(admission))
     }
 
     /// Opt-in, bounded one-action/one-observation composition. No exclusive
@@ -3764,6 +3811,9 @@ impl V2NorthboundMcp {
                         // Lost response cannot reopen the old scope. Explicit
                         // close/reopen is required if expansion cannot settle.
                         state.expanding_scope.insert(binding.id.clone());
+                        if let Some(coordinator) = self.handoff_coordinator.as_ref() {
+                            coordinator.invalidate_context(binding.id.as_str());
+                        }
                         state.refs.invalidate_window_refs(&binding.id);
                         state.native_observations.remove(&binding.id);
                         state.browser_bindings.remove(&binding.id);

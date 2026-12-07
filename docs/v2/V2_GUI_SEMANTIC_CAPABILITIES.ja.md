@@ -235,12 +235,25 @@ wire shapeは不変だが参照寿命の変更なので旧client/実機互換性
 Context closeは新規northbound権限を直ちに失効させるが、cancelではない。
 既存Hub inboxで先行Execute要求の後にcleanup controlを受け付け、
 同一Contextの永続pending command（native/browser/upload stagingを含む）が
-全てsettleするまでbackend session endを保留する。別Contextの全操作完了は
-要求せず、既存Agent実行レーンと署名付き終了ACKを再利用する。
-再認証・checkpoint rolloverもcleanup waiterをdrainするが、既存のsession寿命・
+全てsettleするまでbackend session endを保留する。
+Hubは既存実行レーンのidle境界でcleanupを1件送信し、双方が可能ならsemantic dispatchと
+交互に選択する。別Contextのqueue全件完了は要求しない。promote済みsemantic operationは
+cleanup ACKまで永続ActiveNotDispatchedを維持し、dispatch前cancelが可能。別queue/grantなし。
+Agentはblocking staging I/Oを含むcleanup workerを1つだけ実行し、署名付きheartbeat/control
+loopを維持する。semantic dispatchの重複とidle必須Handoff controlは拒否する。
+stream終了時はworkerをjoinしてから再接続・停止し、旧sessionへの成功ACKを捏造しない。
+Hub/Agentのpaired upgrade/rollbackを要求し、混在versionが順序契約に違反する場合は
+並行実行せず拒否する。再認証・checkpoint rolloverもcleanup waiterをdrainするが、既存のsession寿命・
 通信障害境界に従う。live sessionあたりcleanup waiter上限128。
 過負荷・要求喪失・通信切断時はcleanup完了とみなさず、ACK確認時のみ
 backend_session_endedをtrueとする。semantic commandを再試行しない。
+Handoffのobserved selectionはremote admission前、admitted selectionは応答後に
+既存northbound context guard内で公開する。後者は同一generation/revision、owner、
+有効期限、scopeを再検証する。close/expiry/generation/revision fenceとscope expansion
+受付は選択を失効させる。遅延allowは終了Contextの選択を復活させず、新しい別Contextの
+選択を上書きしない。remote admission中にguardを保持しない。retirementは
+cancel/quarantine解除に使わない。失効前にoperator controlがselectionを取得した場合の
+selection-to-inbox順序境界は別途確認対象であり、今回の遅延admission試験の証明範囲外。
 
 終了したContextのcleanup intentは既存northbound registryで保持し、
 HTTP要求の寿命に依存させない。受付はnonblocking、明示closeのACK待ちは最大30秒。
@@ -275,7 +288,12 @@ staging起動時回収に依存する。認証済みAgent sessionの既定寿命
 受入証拠：offline close futureをlocal retirement後・inbox挿入前に中断し、
 caller非依存のexpiry・ACK回収を確認。隔離HTTP/TLS Hub/Agent E2Eでは
 provider cleanup待ち中のHTTP caller喪失、別context受付、失効ref拒否、
-後続northbound要求なしの再接続後回収を確認。128件飽和fixtureはpositive ACKでのみ
+後続northbound要求なしの再接続後回収を確認。5秒のfixture heartbeat timeoutを
+500ms以上超えるprovider cleanup停止でも同じAgent generationを維持し、semantic workの
+永続未送信・dispatch前cancel・cleanup後の後続実行を確認。Handoff allowの遅延応答は
+close済み選択を復活させず新Contextのopaque handleを上書きしない。scope expansionも
+両selectionを失効させる。cleanup中のstream喪失ではworker join後に再接続し、ACK喪失の
+終了済みidentityを新generationで再回収することを確認。128件飽和fixtureはpositive ACKでのみ
 容量を解放し、100回のupload/download staging反復はrecord数・private directoryを
 ゼロに戻した。実MacのCua 0.19.3既存MCP socketへのlifecycle-only probeで32/32の
 exact inactive end、終了label拒否、冪等な再end、別session非干渉を確認。

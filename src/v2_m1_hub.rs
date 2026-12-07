@@ -1043,14 +1043,31 @@ impl SingleDeviceHub {
         tokio::pin!(session_hard_deadline);
         let mut session_reauth_requested = false;
         let mut generation_rollover_requested = false;
+        // The durable execution controller still owns the semantic queue.
+        // A promoted operation may wait here, not yet dispatched, while one
+        // lifecycle control occupies the same Agent execution lane.
+        let mut next_dispatch: Option<OperationRef> = None;
+        let mut prefer_semantic = false;
 
         loop {
-            // All Execute requests ahead of EndBackendSession have been
-            // processed by this inbox. Wait for their durable pending entries
-            // to settle, including queued operations, before sending cleanup.
-            // Do not wait for cleanup acknowledgements inside this branch.
-            for (context_id, waiter) in &mut backend_session_end_waiters {
-                if !waiter.sent && backend_session_end_ready(context_id, &pending) {
+            let cleanup_in_flight = backend_session_end_waiters
+                .values()
+                .any(|waiter| waiter.sent);
+            let semantic_in_flight = pending
+                .values()
+                .any(|operation| operation.envelope.is_some());
+            if !cleanup_in_flight && !semantic_in_flight {
+                // Wait for every already-admitted operation on the retired
+                // context. Alternate eligible cleanup and semantic dispatch
+                // when both exist, so neither side monopolizes the lane.
+                let ready = if prefer_semantic && next_dispatch.is_some() {
+                    None
+                } else {
+                    backend_session_end_waiters.iter_mut().find(|(id, waiter)| {
+                        !waiter.sent && backend_session_end_ready(id, &pending)
+                    })
+                };
+                if let Some((context_id, waiter)) = ready {
                     let remote = self.inner.material.hub_identity.backend_session_end(
                         &hello,
                         &challenge,
@@ -1060,6 +1077,21 @@ impl SingleDeviceHub {
                     )?;
                     send_hub(&outbound, HubToAgent::BackendSessionEnd(remote)).await?;
                     waiter.sent = true;
+                    prefer_semantic = true;
+                } else if let Some(operation) = next_dispatch.take() {
+                    self.dispatch_next(
+                        CompletionDecision::StartNext(operation),
+                        &outbound,
+                        &hello,
+                        &challenge,
+                        generation,
+                        capability_revision,
+                        session_clock,
+                        &mut pending,
+                        &mut queue_order,
+                    )
+                    .await?;
+                    prefer_semantic = false;
                 }
             }
             if !generation_rollover_requested
@@ -1284,28 +1316,7 @@ impl SingleDeviceHub {
                             });
                             match decision {
                                 AdmissionDecision::StartNow(operation) => {
-                                    if let DispatchOutcome::Rejected(next) = self.dispatch_operation(
-                                        &outbound,
-                                        &hello,
-                                        &challenge,
-                                        generation,
-                                        capability_revision,
-                                        session_clock,
-                                        &operation.operation_id,
-                                        &mut pending,
-                                    ).await? {
-                                        self.dispatch_next(
-                                            next,
-                                            &outbound,
-                                            &hello,
-                                            &challenge,
-                                            generation,
-                                            capability_revision,
-                                            session_clock,
-                                            &mut pending,
-                                            &mut queue_order,
-                                        ).await?;
-                                    }
+                                    next_dispatch = Some(operation);
                                 }
                                 AdmissionDecision::Queued { .. } => queue_order.push_back(operation_id),
                             }
@@ -1368,17 +1379,12 @@ impl SingleDeviceHub {
                                     }
                                     queue_order.retain(|queued| queued != &operation_id);
                                     let _ = reply.send(Ok(CancellationDisposition::CancelledBeforeExecution));
-                                    self.dispatch_next(
-                                        next,
-                                        &outbound,
-                                        &hello,
-                                        &challenge,
-                                        generation,
-                                        capability_revision,
-                                        session_clock,
-                                        &mut pending,
-                                        &mut queue_order,
-                                    ).await?;
+                                    if next_dispatch.as_ref().is_some_and(|op| op.operation_id == operation_id) {
+                                        next_dispatch = None;
+                                    }
+                                    if let CompletionDecision::StartNext(operation) = next {
+                                        next_dispatch = Some(operation);
+                                    }
                                 }
                                 CancellationDecision::SendCancellation(operation) => {
                                     tracing::info!(
@@ -1452,7 +1458,7 @@ impl SingleDeviceHub {
                             .await?;
                         }
                         AgentToHub::Result(result) => {
-                            self.handle_result(
+                            if let CompletionDecision::StartNext(operation) = self.handle_result(
                                 result,
                                 &outbound,
                                 &hello,
@@ -1462,7 +1468,9 @@ impl SingleDeviceHub {
                                 session_clock,
                                 &mut pending,
                                 &mut queue_order,
-                            ).await?;
+                            ).await? {
+                                next_dispatch = Some(operation);
+                            }
                         }
                         AgentToHub::ReconciliationReport(report) => {
                             self.handle_reconciliation_report(
@@ -2035,7 +2043,7 @@ impl SingleDeviceHub {
         session_clock: &TrustedSessionClock,
         pending: &mut HashMap<String, PendingOperation>,
         queue_order: &mut VecDeque<String>,
-    ) -> Result<(), HubServiceError> {
+    ) -> Result<CompletionDecision, HubServiceError> {
         {
             let persistent = self.inner.persistent.lock().await;
             verify_remote_result(&persistent.registry, hello, challenge, &result)?;
@@ -2114,19 +2122,7 @@ impl SingleDeviceHub {
                         crate::v2_m0::DeviceErrorCode::BackendOutcomeIndeterminate,
                     )));
                 }
-                return self
-                    .dispatch_next(
-                        next,
-                        outbound,
-                        hello,
-                        challenge,
-                        generation,
-                        capability_revision,
-                        session_clock,
-                        pending,
-                        queue_order,
-                    )
-                    .await;
+                return Ok(next);
             }
             let cancelled_queued = {
                 let mut persistent = self.inner.persistent.lock().await;
@@ -2189,7 +2185,7 @@ impl SingleDeviceHub {
             );
             self.maybe_send_recovery_challenge(outbound, generation, session_clock)
                 .await?;
-            return Ok(());
+            return Ok(CompletionDecision::Idle);
         }
 
         let (terminal_state, evidence) = terminal_evidence_for_device_result(&device_result)
@@ -2250,18 +2246,7 @@ impl SingleDeviceHub {
             };
             let _ = operation.reply.send(response);
         }
-        self.dispatch_next(
-            next,
-            outbound,
-            hello,
-            challenge,
-            generation,
-            capability_revision,
-            session_clock,
-            pending,
-            queue_order,
-        )
-        .await
+        Ok(next)
     }
 
     #[allow(clippy::too_many_arguments)]

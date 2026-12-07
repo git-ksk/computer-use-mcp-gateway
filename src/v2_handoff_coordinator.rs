@@ -759,6 +759,7 @@ impl HandoffCoordinator {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn admit_agent_with_context_valid_for(
         &self,
         principal: &AuthenticatedClientPrincipal,
@@ -768,8 +769,34 @@ impl HandoffCoordinator {
         command: &DeviceCommand,
         context_valid_for: Option<Duration>,
     ) -> Result<Option<HandoffAdmission>, HandoffCoordinatorError> {
-        if !is_phase1_protected_command(command) {
+        let Some(binding) = self.prepare_admission(
+            principal,
+            device_id,
+            generation,
+            capability_revision,
+            command,
+            context_valid_for,
+        ) else {
             return Ok(None);
+        };
+        let admission = self.resolve_admission(binding).await?;
+        self.publish_admitted_selection(&admission, context_valid_for);
+        Ok(Some(admission))
+    }
+
+    // Production callers publish observed and admitted selections under the
+    // existing interaction registry guard, on either side of remote I/O.
+    pub(crate) fn prepare_admission(
+        &self,
+        principal: &AuthenticatedClientPrincipal,
+        device_id: &str,
+        generation: u64,
+        capability_revision: u64,
+        command: &DeviceCommand,
+        context_valid_for: Option<Duration>,
+    ) -> Option<HandoffAgentBinding> {
+        if !is_phase1_protected_command(command) {
+            return None;
         }
 
         let exact_window = exact_window_binding(command);
@@ -781,18 +808,21 @@ impl HandoffCoordinator {
             surface: exact_window.map(HandoffSurfaceBinding::OsWindow),
             verification_candidate: is_exact_verification_candidate(command),
         };
-        let request = binding.legacy_request();
-        self.remember_observed_window(&request, context_valid_for);
-        let decision = self.backend.admit_agent(request.clone()).await?;
+        self.remember_observed_window(&binding.legacy_request(), context_valid_for);
+        Some(binding)
+    }
+
+    pub(crate) async fn resolve_admission(
+        &self,
+        binding: HandoffAgentBinding,
+    ) -> Result<HandoffAdmission, HandoffCoordinatorError> {
+        let decision = self.backend.admit_agent(binding.legacy_request()).await?;
         match decision {
-            AgentAuthorityDecision::Allow => {
-                self.remember_admitted_window(&request, context_valid_for);
-                Ok(Some(HandoffAdmission {
-                    binding,
-                    verification: None,
-                    verification_local_to_agent: self.remote_hub.is_some(),
-                }))
-            }
+            AgentAuthorityDecision::Allow => Ok(HandoffAdmission {
+                binding,
+                verification: None,
+                verification_local_to_agent: self.remote_hub.is_some(),
+            }),
             AgentAuthorityDecision::Deny => Err(HandoffCoordinatorError::AuthoritySuspended),
             AgentAuthorityDecision::Verification(token) => {
                 if !binding.verification_candidate
@@ -800,12 +830,22 @@ impl HandoffCoordinator {
                 {
                     return Err(HandoffCoordinatorError::InvalidSemanticDecision);
                 }
-                Ok(Some(HandoffAdmission {
+                Ok(HandoffAdmission {
                     binding,
                     verification: Some(token),
                     verification_local_to_agent: self.remote_hub.is_some(),
-                }))
+                })
             }
+        }
+    }
+
+    pub(crate) fn publish_admitted_selection(
+        &self,
+        admission: &HandoffAdmission,
+        context_valid_for: Option<Duration>,
+    ) {
+        if admission.verification.is_none() {
+            self.remember_admitted_window(&admission.binding.legacy_request(), context_valid_for);
         }
     }
 
