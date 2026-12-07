@@ -120,7 +120,7 @@ async fn shell_and_cua_share_one_owner_fence_quarantine_and_resolution_boundary(
             allowed_write_roots: vec![],
             denied_write_subpaths: vec![],
             allowed_cwd_roots: vec![cwd.clone(), state_root.clone()],
-            state_dir: agent_state,
+            state_dir: agent_state.clone(),
             ephemeral_data_parent: None,
             heartbeat_interval: E2E_AGENT_HEARTBEAT_INTERVAL,
             reconnect: ReconnectPolicy {
@@ -197,6 +197,145 @@ async fn shell_and_cua_share_one_owner_fence_quarantine_and_resolution_boundary(
         shell.receipt.evidence,
         ExecutionEvidence::VerifiedAgentResult
     );
+
+    // Real HTTP northbound -> signed Hub/Agent -> actual private staging
+    // brokers with deterministic Cua-shaped browser responses. No physical
+    // browser, real user file, or production state is involved.
+    use computer_use_mcp_gateway::{
+        v2_m0::DeviceCapability,
+        v2_m0_trust::ClientAuthorizationPolicy,
+        v2_m1_northbound::{TrustedProxyConfig, V2NorthboundMcp, build_trusted_proxy_router},
+    };
+    use serde_json::{Value, json};
+    let proxy = TrustedProxyConfig::new(
+        "https://hub.example/mcp",
+        "https://access.example",
+        "transfer-fixture",
+    )?;
+    let mut policy = ClientAuthorizationPolicy::default();
+    for capability in [
+        DeviceCapability::BrowserInspect,
+        DeviceCapability::BrowserUploadFile,
+        DeviceCapability::BrowserDownload,
+    ] {
+        policy.allow_device_capability(proxy.principal(), handle.device_id(), capability);
+    }
+    let router = build_trusted_proxy_router(V2NorthboundMcp::new(handle.clone(), policy), proxy);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}/mcp", listener.local_addr()?);
+    let transfer_server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let client = reqwest::Client::new();
+    let transfer_rpc = |name: &str, arguments: Value| {
+        let request = client.post(&endpoint)
+            .header("Origin", "https://hub.example")
+            .header("MCP-Protocol-Version", "2026-07-28")
+            .header("Mcp-Method", "tools/call")
+            .header("Mcp-Name", name)
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":name,"arguments":arguments,"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}
+            }}));
+        async move { Ok::<Value, anyhow::Error>(request.send().await?.json().await?) }
+    };
+    let transfer_payload = |body: Value| -> Result<Value> {
+        anyhow::ensure!(
+            body.get("error").is_none() && body["result"]["isError"] != true,
+            "fixture transfer RPC refused: {body}"
+        );
+        let content = body["result"]["content"]
+            .as_array()
+            .context("transfer content")?;
+        let text = content
+            .iter()
+            .find_map(|part| part["text"].as_str())
+            .context("transfer text")?;
+        Ok(serde_json::from_str(text)?)
+    };
+    let retired = transfer_payload(transfer_rpc("open_interaction_context", json!({})).await?)?;
+    let sentinel = transfer_payload(transfer_rpc("open_interaction_context", json!({})).await?)?;
+    let retired_id = &retired["context_id"];
+    let sentinel_id = &sentinel["context_id"];
+    let stage = |context: &Value| {
+        transfer_rpc(
+            "browser_stage_upload_file",
+            json!({"context_id":context,"file_name":"fixture.txt","data_base64":"YWJj"}),
+        )
+    };
+    let old_upload = transfer_payload(stage(retired_id).await?)?;
+    let keep_upload = transfer_payload(stage(sentinel_id).await?)?;
+    let bind = transfer_payload(
+        transfer_rpc(
+            "browser_bind",
+            json!({"context_id":retired_id,"process_id":101,"window_id":77}),
+        )
+        .await?,
+    )?;
+    let target = &bind["target_ref"];
+    let tab = &bind["tabs"][0]["tab_ref"];
+    let snap = transfer_payload(transfer_rpc("browser_inspect", json!({"context_id":retired_id,"target_ref":target,"tab_ref":tab,"include_screenshot":false})).await?)?;
+    let action = &snap["action_refs"][0]["element_ref"];
+    let downloaded = transfer_payload(transfer_rpc("browser_download_file", json!({"context_id":retired_id,"target_ref":target,"tab_ref":tab,"element_ref":action,"destination_name":"fixture.txt","max_bytes":1024,"overwrite":false})).await?)?;
+    assert_eq!(downloaded["data_base64"], "Zml4dHVyZS1kb3dubG9hZA==");
+    let upload_root = agent_state.join("browser-upload-staging");
+    let download_root = agent_state.join("browser-download-staging");
+    assert_eq!(std::fs::read_dir(&upload_root)?.count(), 2);
+    assert_eq!(std::fs::read_dir(&download_root)?.count(), 1);
+    let closed = transfer_payload(
+        transfer_rpc(
+            "close_interaction_context",
+            json!({"context_id":retired_id}),
+        )
+        .await?,
+    )?;
+    assert_eq!(closed["backend_session_ended"], true);
+    assert_eq!(std::fs::read_dir(&upload_root)?.count(), 1);
+    assert_eq!(std::fs::read_dir(&download_root)?.count(), 0);
+    assert!(
+        transfer_rpc(
+            "browser_stage_upload_file",
+            json!({"context_id":retired_id,"file_name":"fixture.txt","data_base64":"YWJj"})
+        )
+        .await?
+        .to_string()
+        .contains("interaction_context_stale")
+    );
+    let stale_download = transfer_rpc("browser_download_file", json!({"context_id":retired_id,"target_ref":target,"tab_ref":tab,"element_ref":action,"destination_name":"fixture.txt","max_bytes":1024,"overwrite":false})).await?;
+    assert!(
+        stale_download
+            .to_string()
+            .contains("interaction_context_stale")
+    );
+    // The other context's staged ref remains usable via its own new browser
+    // binding, proving that the exact retirement did not remove it.
+    let keep_bind = transfer_payload(
+        transfer_rpc(
+            "browser_bind",
+            json!({"context_id":sentinel_id,"process_id":101,"window_id":77}),
+        )
+        .await?,
+    )?;
+    let keep_target = &keep_bind["target_ref"];
+    let keep_tab = &keep_bind["tabs"][0]["tab_ref"];
+    let keep_snap = transfer_payload(transfer_rpc("browser_inspect", json!({"context_id":sentinel_id,"target_ref":keep_target,"tab_ref":keep_tab,"include_screenshot":false})).await?)?;
+    let upload_action = &keep_snap["action_refs"][1]["element_ref"];
+    let cross = transfer_rpc("browser_upload_file", json!({"context_id":sentinel_id,"target_ref":keep_target,"tab_ref":keep_tab,"element_ref":upload_action,"file_refs":[old_upload["file_ref"]]})).await?;
+    assert!(cross.to_string().contains("scoped_ref_stale"));
+    let assigned = transfer_payload(transfer_rpc("browser_upload_file", json!({"context_id":sentinel_id,"target_ref":keep_target,"tab_ref":keep_tab,"element_ref":upload_action,"file_refs":[keep_upload["file_ref"]]})).await?)?;
+    assert_eq!(assigned["file_count"], 1);
+    assert_eq!(std::fs::read_dir(&upload_root)?.count(), 0);
+    assert_eq!(
+        transfer_payload(
+            transfer_rpc(
+                "close_interaction_context",
+                json!({"context_id":sentinel_id})
+            )
+            .await?
+        )?["backend_session_ended"],
+        true
+    );
+    assert_eq!(handle.current_generation().await, Some(initial_generation));
+    assert!(handle.desktop_quarantine().await.is_none());
+    transfer_server.abort();
 
     // A provider-level error after an effectful request was dispatched is not
     // proof of non-execution. The Agent sends a closed signed indeterminate

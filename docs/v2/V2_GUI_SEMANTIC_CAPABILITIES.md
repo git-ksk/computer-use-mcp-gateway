@@ -438,9 +438,37 @@ baseline observation median 134.809 ms/max 145.327 ms; concurrent close
 median 140.691 ms/max 154.327 ms; 36/36 positive cleanup ACKs, no generation
 change or quarantine. These are descriptive mock-provider measurements
 on the same candidate, not a pre-change comparison or physical p95/p99.
-Integrated physical browser transfer (console locked), default daemon TTL
-and full process-crash/provider reclamation, long-duration daemon RSS,
-and matched physical mixed-workload throughput remain open.
+Further #437 acceptance used only new, randomly named lifecycle labels
+on the installed Cua 0.19.3 daemon (no GUI action or daemon restart).
+After SIGKILL of the owning MCP proxy, its explicit context label remained
+active after 1s; another proxy ended precisely that label, verified its
+subsequent refusal and idempotent re-end, and preserved a separate live
+label. A second SIGKILL probe did not touch the abandoned label during
+335.077s of wall time; it was then refused while a separate live label
+passed 66 state queries. The probe did not change TTL configuration
+(no override found in the accessible daemon process listing); this
+establishes reclamation by the observation point under the deployed
+configuration, not an exact expiry timestamp or every provider resource's
+release after a complete daemon/Hub/Agent crash.
+
+A separate isolated direct-mode paced run (32 warmups, 512 four-call
+cycles, minimum 250ms spacing, 171.939s wall time) measured RSS KiB
+30,592 after warmup, 117,680 at 64, 121,872 at 128, 122,016 at 512
+and 122,016 after 5s idle. All exact end/inactive refusal/re-end checks
+and the independent sentinel passed; median 3.598ms/p95 7.977ms per
+cycle, excluding pacing. This is slower paced churn than the earlier
+burst probes, not a controlled attribution of RSS growth or a multi-day
+daemon soak. Do not infer a universal memory bound from either workload.
+
+The HTTP/TLS Desktop E2E now uses real northbound browser bind/inspect,
+upload staging, download finalization and signed close with a Cua-shaped
+fixture. It proves that close removes the retired upload and completed
+download directories, refuses old context and scoped upload refs, and
+preserves a separate context's staged file for successful assignment.
+No physical browser is used. Integrated physical browser transfer
+(console locked), complete process-crash/provider resource acceptance,
+long-duration daemon RSS and matched physical throughput remain open;
+coordinate these with #412/#432/#436 and final gate #357.
 
 
 ### Shared device observation retirement

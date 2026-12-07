@@ -321,8 +321,24 @@ HTTP/TLS Desktop E2Eは36roundでbaseline/mixed順を交互にし、各roundは�
 通常観測・closeを実行、warmup 4roundを除外。各16sampleの通常観測中央値134.809ms/
 最大145.327ms、close同時実行中央値140.691ms/最大154.327ms、36/36 positive ACK、
 generation変更・quarantineなし。同一candidateのmock測定であり、新旧比較や実機p95/p99ではない。
-実機browser transfer統合（画面lock中）、既定daemon TTLと全process crash後provider回収、
-長期daemon RSS、実機混合負荷の同条件throughputは未完了。
+追加#437実測では既存Cua 0.19.3 daemonに新規random labelのみ作成し、所有MCP proxyを
+SIGKILL。1秒後もexplicit context labelはactiveで、別proxyからexact end・終了label拒否・
+冪等再end・別session非干渉を確認。別のSIGKILL試験では放置labelに触れず335.077秒後に
+拒否を確認し、別sentinelは66回のstate queryで維持。TTL設定変更なし（参照可能なdaemon
+process listingにoverrideなし）。稼働設定で観測時点までの回収を確認したもので、
+正確な失効時刻やdaemon/Hub/Agent全process crash後の全provider resource解放を証明しない。
+
+別の隔離direct-mode paced試験は32 warmup・512回（4call/cycle、最小250ms間隔、
+171.939秒）で全exact end・終了label拒否・冪等再end・別sentinel非干渉に合格。
+RSS KiBはwarmup後30,592、64回117,680、128回121,872、512回122,016、
+5秒idle後122,016。cycle中央値3.598ms/p95 7.977ms（待機時間除外）。
+burst試験とは負荷条件が異なり、RSS原因の特定や数日daemon soakの証拠ではない。
+
+HTTP/TLS Desktop E2Eに実northbound browser bind/inspect・upload staging・download
+finalization・署名付きcloseをCua-shaped fixtureで追加。終了upload/completed downloadの
+directory回収、旧Context/scoped upload ref拒否、別Contextのstaged file保持とassignment成功を確認。
+実機browser transfer統合（画面lock中）、全process crash後のprovider resource受入、
+長期daemon RSS、実機混合負荷の同条件throughputは残り。#412/#432/#436と#357で整合を取る。
 production daemon再起動・GUI操作・権限変更なし。
 
 

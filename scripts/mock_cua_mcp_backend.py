@@ -99,6 +99,8 @@ def handle_request(message: dict) -> None:
                     {"name": "get_screen_size", "inputSchema": {"type": "object"}},
                     {"name": "click", "inputSchema": {"type": "object"}},
                     {"name": "drag", "inputSchema": {"type": "object"}},
+                    {"name": "get_browser_state", "inputSchema": {"type": "object"}},
+                    {"name": "end_session", "inputSchema": {"type": "object"}},
                     {"name": "browser_click", "inputSchema": {"type": "object"}},
                     {"name": "browser_set_input_files", "inputSchema": {"type": "object"}},
                     {"name": "browser_download", "inputSchema": {"type": "object"}},
@@ -141,6 +143,31 @@ def handle_request(message: dict) -> None:
             )
         else:
             success(request_id)
+    elif name == "end_session":
+        session = (params.get("arguments") or {}).get("session")
+        success(request_id, {"session": session, "active": False})
+    elif name == "get_browser_state":
+        arguments = params.get("arguments") or {}
+        if arguments.get("snapshot_format") == "semantic_v2":
+            success(request_id, {
+                "status": "ok", "mode": "snapshot",
+                "target_id": arguments.get("target_id"), "tab_id": arguments.get("tab_id"),
+                "snapshot": {"format": "semantic_v2", "id": "fixture-snapshot", "complete": True, "omitted": {}},
+                "outline": "fixture transfer page",
+                "refs": [
+                    {"ref": "p1:1", "role": "link", "name": "download", "states": {},
+                     "actions": ["click"], "frame": "main", "visibility": "visible"},
+                    {"ref": "p1:2", "role": "button", "name": "upload", "states": {},
+                     "actions": ["upload"], "frame": "main", "visibility": "visible"},
+                ],
+                "content_refs": [],
+            })
+        else:
+            success(request_id, {
+                "status": "ok", "mode": "bind", "binding_quality": "exact",
+                "mutation_allowed": True, "target_id": "fixture-target",
+                "tabs": [{"tab_id": "fixture-tab", "active": True}],
+            })
     elif name == "browser_click":
         if AMBIGUOUS_BROWSER_CLICK_MARKER is not None:
             append(AMBIGUOUS_BROWSER_CLICK_MARKER, {"tool": name, "dispatched": True})
