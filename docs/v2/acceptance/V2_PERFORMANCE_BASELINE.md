@@ -70,9 +70,46 @@ These are baseline observations only. Unpaced and paced samples are not matched
 before/after evidence. The earlier external ChatGPT samples in #432 were exploratory
 and do not isolate Tunnel overhead. No claim of 30% improvement is made.
 
+## Paced, typed screen-geometry baseline (2026-12-07 JST)
+
+Independent MacOSMCP client, installed v0.9.0, existing loopback Caddy proxy.
+Both runs use the strict typed-observation-v2 validator, five warmups, 30
+measured calls, and 1.1 seconds minimum idle time. Reuse was run first.
+
+| Connection policy | Successes | p50 ms | p95 ms | Measured connect attempts | Request/response body bytes |
+|---|---:|---:|---:|---:|---:|
+| [Reuse](performance/v090-proxy-geometry-reuse-typed.json) | 30/30 | 210.320 | 1325.525 | 0 | 8696 / 6506 |
+| [New](performance/v090-proxy-geometry-new-typed.json) | 30/30 | 161.298 | 233.816 | 30 | 8696 / 6506 |
+
+No failures or rate-limit refusals were observed. Neither p95 meets the
+provisional 200 ms target, and p99 is not supported by the sample count.
+These are sequential connection-policy profiles on the same installed
+release, not a release comparison or proof that reuse causes worse
+latency. Concurrent legitimate traffic and changing host load were not
+controlled. Repeat in alternating order in an isolated workload before
+deciding a connection policy. Storage profiles, actual candidate
+comparison, stage attribution, CPU/RSS and Tunnel/client overhead remain
+open. No production configuration or live binaries were changed.
+
+### Candidate lock-scope reduction
+
+Native snapshot projection now computes the raw-ref uniqueness map and
+keyed element digests before acquiring the interaction-state guard.
+The guarded transaction still checks live context/session/observation,
+compares the bounded prior digest set, atomically mints refs and commits
+the baseline. Public-ref remapping, full/patch JSON construction and
+exact encoded-size comparison occur after releasing the guard. The HMAC
+key remains immutable and shared only by clones of the northbound service.
+A subsequent observation/epoch retirement still invalidates any returned
+refs before their next guarded admission. No change to payload format,
+ref authority, bounds or fallback rules. This removes known work from
+the critical section; the lock-hold improvement and end-to-end speed
+benefit are not yet measured. Browser projection remains a separate
+measurement/optimization target.
+
 ## Open measurement work
 
-- Capture matched paced screen and storage profiles for both connection policies.
+- Repeat paced screen profiles and capture storage profiles for both connection policies.
 - Separate approved authenticated direct Hub/fixture, proxy, and external MCP paths;
   distinguish HTTP client timing from model orchestration.
 - Extend the existing payload-free OpenTelemetry instrumentation for bounded per-stage

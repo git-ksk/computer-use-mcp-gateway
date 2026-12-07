@@ -1,0 +1,241 @@
+{
+  "profile": "proxy",
+  "tool": "get_screen_size",
+  "connection": "new",
+  "protocol": "2026-07-28",
+  "validation": "typed-observation-v2",
+  "requested_samples": 30,
+  "warmup_connect_attempts": 5,
+  "interval_seconds": 1.1,
+  "stop_reason": null,
+  "warmup_failures": 0,
+  "timing_boundary": "client HTTP request through full response body",
+  "unmeasured": [
+    "client model orchestration",
+    "individual server stages",
+    "wire bytes",
+    "CPU/RSS",
+    "state writes"
+  ],
+  "attempts": 30,
+  "successes": 30,
+  "failures": 0,
+  "p50_ms": 161.298,
+  "p95_ms": 233.816,
+  "p99_ms": null,
+  "request_body_bytes": 8696,
+  "response_body_bytes": 6506,
+  "connect_attempts": 30,
+  "samples": [
+    {
+      "ms": 139.615,
+      "sent": 289,
+      "received": 216,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 161.298,
+      "sent": 289,
+      "received": 216,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 146.432,
+      "sent": 289,
+      "received": 216,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 148.854,
+      "sent": 289,
+      "received": 216,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 188.037,
+      "sent": 290,
+      "received": 217,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 203.622,
+      "sent": 290,
+      "received": 217,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 142.661,
+      "sent": 290,
+      "received": 217,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 148.801,
+      "sent": 290,
+      "received": 217,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 162.366,
+      "sent": 290,
+      "received": 217,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 176.556,
+      "sent": 290,
+      "received": 217,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 188.714,
+      "sent": 290,
+      "received": 217,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 187.67,
+      "sent": 290,
+      "received": 217,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 147.471,
+      "sent": 290,
+      "received": 217,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 173.529,
+      "sent": 290,
+      "received": 217,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 188.403,
+      "sent": 290,
+      "received": 217,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 138.877,
+      "sent": 290,
+      "received": 217,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 178.87,
+      "sent": 290,
+      "received": 217,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 233.816,
+      "sent": 290,
+      "received": 217,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 168.084,
+      "sent": 290,
+      "received": 217,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 140.226,
+      "sent": 290,
+      "received": 217,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 146.754,
+      "sent": 290,
+      "received": 217,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 134.311,
+      "sent": 290,
+      "received": 217,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 242.853,
+      "sent": 290,
+      "received": 217,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 155.55,
+      "sent": 290,
+      "received": 217,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 136.686,
+      "sent": 290,
+      "received": 217,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 164.934,
+      "sent": 290,
+      "received": 217,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 169.314,
+      "sent": 290,
+      "received": 217,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 173.651,
+      "sent": 290,
+      "received": 217,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 132.424,
+      "sent": 290,
+      "received": 217,
+      "outcome": "ok",
+      "connect_attempts": 1
+    },
+    {
+      "ms": 159.583,
+      "sent": 290,
+      "received": 217,
+      "outcome": "ok",
+      "connect_attempts": 1
+    }
+  ]
+}

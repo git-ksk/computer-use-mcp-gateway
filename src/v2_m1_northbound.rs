@@ -1169,7 +1169,6 @@ struct NorthboundInteractionState {
     refs: ScopedBackendRefRegistry,
     browser_refs: BrowserRefRegistry,
     delta_baselines: std::collections::HashMap<InteractionContextId, WindowDeltaBaseline>,
-    delta_key: ring::hmac::Key,
     // Metadata follows the existing context lifecycle.
     observation_epoch: u64,
     native_observations: std::collections::HashMap<InteractionContextId, String>,
@@ -1187,7 +1186,6 @@ impl NorthboundInteractionState {
             browser_refs: BrowserRefRegistry::new(DEFAULT_MAX_BROWSER_REFS_PER_CONTEXT)
                 .expect("static browser-ref limit is valid"),
             delta_baselines: std::collections::HashMap::new(),
-            delta_key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &rand::random::<[u8; 32]>()),
             observation_epoch: 0,
             native_observations: std::collections::HashMap::new(),
             browser_bindings: std::collections::HashMap::new(),
@@ -1479,6 +1477,8 @@ pub struct V2NorthboundMcp {
     handoff_coordinator: Option<Arc<HandoffCoordinator>>,
     status_provider: Option<Arc<dyn OperatorStatusProvider>>,
     interactions: Arc<TokioMutex<NorthboundInteractionState>>,
+    // Immutable process-local key shared by clones, not by the mutable registry.
+    delta_key: Arc<ring::hmac::Key>,
 }
 
 /// Replacement seam for delegated authorization and generic policy engines.
@@ -1525,6 +1525,10 @@ impl V2NorthboundMcp {
             handoff_coordinator: None,
             status_provider: None,
             interactions: Arc::new(TokioMutex::new(NorthboundInteractionState::new())),
+            delta_key: Arc::new(ring::hmac::Key::new(
+                ring::hmac::HMAC_SHA256,
+                &rand::random::<[u8; 32]>(),
+            )),
         }
     }
 
@@ -2025,139 +2029,177 @@ impl V2NorthboundMcp {
                 "window_snapshot_target_mismatch",
             ));
         }
-        self.with_live_interactions(|state, generation, capabilities, now_ms| {
-            let binding = state.validate_expected_binding(
-                principal,
-                expected,
-                self.hub.device_id(),
-                generation,
-                capabilities.revision,
-                now_ms,
-            )?;
-            state.require_latest_native_inspection(&binding.id, inspection_id)?;
-            // Check uniqueness before allocating public refs. Commit the
-            // entire new batch or none; never restore retired authority.
-            let mut remap = BTreeMap::new();
-            for element in &elements {
-                if remap
-                    .insert(element.element_ref.clone(), String::new())
-                    .is_some()
+        // Prepare CPU-heavy digests before taking the shared interaction lock.
+        // The guarded publication below rechecks the latest live observation.
+        // Check uniqueness before allocating public refs. Commit the
+        // entire new batch or none; never restore retired authority.
+        let mut remap = BTreeMap::new();
+        for element in &elements {
+            if remap
+                .insert(element.element_ref.clone(), String::new())
+                .is_some()
+            {
+                return Err(semantic_refusal_error(
+                    "Window snapshot contains duplicate element references",
+                    "window_snapshot_invalid",
+                ));
+            }
+        }
+        let WindowDeltaElements {
+            digests,
+            parent_indices,
+        } = if delta.is_some() {
+            if screenshot.is_some() || elements.len() > MAX_UI_ELEMENTS {
+                return Err(semantic_refusal_error(
+                    "Invalid compact snapshot",
+                    "window_snapshot_invalid",
+                ));
+            }
+            window_delta_digests(&self.delta_key, &elements)?
+        } else {
+            WindowDeltaElements {
+                digests: Vec::new(),
+                parent_indices: Vec::new(),
+            }
+        };
+        let (binding, public_snapshot, public_refs, changed) = self
+            .with_live_interactions(|state, generation, capabilities, now_ms| {
+                let binding = state.validate_expected_binding(
+                    principal,
+                    expected,
+                    self.hub.device_id(),
+                    generation,
+                    capabilities.revision,
+                    now_ms,
+                )?;
+                state.require_latest_native_inspection(&binding.id, inspection_id)?;
+                let previous = state.delta_baselines.get(&binding.id);
+                if delta.is_some()
+                    && previous.is_none()
+                    && state.delta_baselines.len() >= MAX_DELTA_BASELINES
                 {
                     return Err(semantic_refusal_error(
-                        "Window snapshot contains duplicate element references",
-                        "window_snapshot_invalid",
+                        "Compact snapshot cache is full; use ordinary inspection",
+                        "ui_ref_unavailable",
                     ));
                 }
-            }
-            let WindowDeltaElements { digests, parent_indices } = if delta.is_some() {
-                if screenshot.is_some() || elements.len() > MAX_UI_ELEMENTS {
-                    return Err(semantic_refusal_error("Invalid compact snapshot", "window_snapshot_invalid"));
-                }
-                window_delta_digests(&state.delta_key, &elements)?
-            } else {
-                WindowDeltaElements { digests: Vec::new(), parent_indices: Vec::new() }
-            };
-            let previous = state.delta_baselines.get(&binding.id);
-            if delta.is_some() && previous.is_none() && state.delta_baselines.len() >= MAX_DELTA_BASELINES {
-                return Err(semantic_refusal_error("Compact snapshot cache is full; use ordinary inspection", "ui_ref_unavailable"));
-            }
-            let changed = delta.as_ref().and_then(|request| {
-                let base = previous?;
-                if request.base_snapshot_ref.as_deref() != Some(base.snapshot_ref.as_str())
-                    || request.base_snapshot_ref.is_none()
-                    || base.target != target || base.bounds != request.bounds
-                    || !base.complete || !elements_complete || base.digests.len() != digests.len()
-                {
-                    return None;
-                }
-                Some(base.digests.iter().zip(&digests).enumerate()
-                    .filter_map(|(index, (old, new))| (old != new).then_some(index))
-                    .collect::<Vec<_>>())
-            });
-            let raw_refs: Vec<_> =
-                std::iter::once((ScopedRefKind::Snapshot, snapshot_ref.as_str()))
-                    .chain(
-                        elements
+                let changed = delta.as_ref().and_then(|request| {
+                    let base = previous?;
+                    if request.base_snapshot_ref.as_deref() != Some(base.snapshot_ref.as_str())
+                        || request.base_snapshot_ref.is_none()
+                        || base.target != target
+                        || base.bounds != request.bounds
+                        || !base.complete
+                        || !elements_complete
+                        || base.digests.len() != digests.len()
+                    {
+                        return None;
+                    }
+                    Some(
+                        base.digests
                             .iter()
-                            .map(|element| (ScopedRefKind::Element, element.element_ref.as_str())),
+                            .zip(&digests)
+                            .enumerate()
+                            .filter_map(|(index, (old, new))| (old != new).then_some(index))
+                            .collect::<Vec<_>>(),
                     )
-                    .collect();
-            let mut public_refs = state
-                .refs
-                .mint_window_batch(&binding, target, &raw_refs, &[])
-                .map_err(|_| {
-                    semantic_refusal_error(
-                        "Scoped snapshot references could not be allocated",
-                        "ui_ref_unavailable",
-                    )
-                })?
-                .into_iter();
-            let public_snapshot = public_refs
-                .next()
-                .expect("snapshot batch always includes snapshot");
-            for (element, public) in elements.iter().zip(public_refs) {
-                remap.insert(element.element_ref.clone(), public);
-            }
-            for element in &mut elements {
-                element.element_ref = remap[&element.element_ref].clone();
-                element.parent_ref = element
-                    .parent_ref
-                    .as_ref()
-                    .and_then(|parent| remap.get(parent).cloned());
-            }
-            let compact = delta.map(|request| {
-                let mut full = json!({
-                    "type": "window_snapshot",
+                });
+                let raw_refs: Vec<_> =
+                    std::iter::once((ScopedRefKind::Snapshot, snapshot_ref.as_str()))
+                        .chain(
+                            elements.iter().map(|element| {
+                                (ScopedRefKind::Element, element.element_ref.as_str())
+                            }),
+                        )
+                        .collect();
+                let mut public_refs = state
+                    .refs
+                    .mint_window_batch(&binding, target, &raw_refs, &[])
+                    .map_err(|_| {
+                        semantic_refusal_error(
+                            "Scoped snapshot references could not be allocated",
+                            "ui_ref_unavailable",
+                        )
+                    })?
+                    .into_iter();
+                let public_snapshot = public_refs
+                    .next()
+                    .expect("snapshot batch always includes snapshot");
+                if let Some(request) = delta.as_ref() {
+                    state.delta_baselines.insert(
+                        binding.id.clone(),
+                        WindowDeltaBaseline {
+                            target,
+                            bounds: request.bounds,
+                            complete: elements_complete,
+                            digests,
+                            snapshot_ref: public_snapshot.clone(),
+                        },
+                    );
+                }
+                Ok((binding, public_snapshot, public_refs, changed))
+            })
+            .await?;
+        // Only the registry transaction and baseline comparison run under
+        // the lock. Remapping, JSON allocation and exact size selection do not.
+        // A concurrent retirement remains authoritative at the next admission.
+        for (element, public) in elements.iter().zip(public_refs) {
+            remap.insert(element.element_ref.clone(), public);
+        }
+        for element in &mut elements {
+            element.element_ref = remap[&element.element_ref].clone();
+            element.parent_ref = element
+                .parent_ref
+                .as_ref()
+                .and_then(|parent| remap.get(parent).cloned());
+        }
+        let compact = delta.map(|request| {
+            let mut full = json!({
+                "type": "window_snapshot",
+                "snapshot_ref": public_snapshot,
+                "process_id": process_id, "window_id": window_id,
+                "elements": elements, "elements_complete": elements_complete,
+                "screenshot": null, "delta_status": "full",
+                "context_id": binding.id.as_str(), "scope": "window_scoped",
+                "device_generation": binding.device_generation,
+                "capability_revision": binding.capability_revision,
+                "previous_delta_refs_invalidated": true,
+            });
+            if let Some(changed) = changed {
+                let patch = json!({
+                    "type": "window_snapshot_delta",
+                    "base_snapshot_ref": request.base_snapshot_ref,
                     "snapshot_ref": public_snapshot,
                     "process_id": process_id, "window_id": window_id,
-                    "elements": elements, "elements_complete": elements_complete,
-                    "screenshot": null, "delta_status": "full",
-                    "context_id": binding.id.as_str(), "scope": "window_scoped",
+                    "context_id": binding.id.as_str(),
                     "device_generation": binding.device_generation,
                     "capability_revision": binding.capability_revision,
+                    "elements_complete": true,
+                    "element_refs": elements.iter().map(|element| &element.element_ref).collect::<Vec<_>>(),
+                    "parent_indices": parent_indices,
+                    "changes": changed.iter().map(|&index| json!({"index":index, "element":elements[index]})).collect::<Vec<_>>(),
                     "previous_delta_refs_invalidated": true,
                 });
-                if let Some(changed) = changed {
-                    let patch = json!({
-                        "type": "window_snapshot_delta",
-                        "base_snapshot_ref": request.base_snapshot_ref,
-                        "snapshot_ref": public_snapshot,
-                        "process_id": process_id, "window_id": window_id,
-                        "context_id": binding.id.as_str(),
-                        "device_generation": binding.device_generation,
-                        "capability_revision": binding.capability_revision,
-                        "elements_complete": true,
-                        "element_refs": elements.iter().map(|element| &element.element_ref).collect::<Vec<_>>(),
-                        "parent_indices": parent_indices,
-                        "changes": changed.iter().map(|&index| json!({"index":index, "element":elements[index]})).collect::<Vec<_>>(),
-                        "previous_delta_refs_invalidated": true,
-                    });
-                    // The exact encoded JSON payload must be smaller; no
-                    // assertion about HTTP/TLS bytes or provider-side work.
-                    if patch.to_string().len() < full.to_string().len() {
-                        full = patch;
-                    }
+                // The exact encoded JSON payload must be smaller; no
+                // assertion about HTTP/TLS bytes or provider-side work.
+                if patch.to_string().len() < full.to_string().len() {
+                    full = patch;
                 }
-                state.delta_baselines.insert(binding.id.clone(), WindowDeltaBaseline {
-                    target, bounds: request.bounds, complete: elements_complete, digests,
-                    snapshot_ref: public_snapshot.clone(),
-                });
-                full
-            });
-            Ok((
-                DeviceResult::WindowSnapshot {
-                    snapshot_ref: public_snapshot,
-                    process_id,
-                    window_id,
-                    elements,
-                    elements_complete,
-                    screenshot,
-                },
-                binding,
-                compact,
-            ))
-        })
-        .await
+            }
+            full
+        });
+        Ok((
+            DeviceResult::WindowSnapshot {
+                snapshot_ref: public_snapshot,
+                process_id,
+                window_id,
+                elements,
+                elements_complete,
+                screenshot,
+            },
+            binding,
+            compact,
+        ))
     }
 
     async fn prepare_browser_call(

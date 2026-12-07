@@ -49,9 +49,37 @@ MacOSMCPから独立して既存Caddy Proxy（8103）経由で逐次実行。
 実際の接続再利用は未確定。間隔の異なる測定は改善前後の比較ではない。
 外部ChatGPT測定は探索値であり、Tunnel単体の遅延や30%改善は未証明。
 
+## 型検証付き画面サイズ実測（2026-12-07 JST）
+
+現行v0.9.0の既存Caddy loopback proxyに、独立MacOSMCP clientから実行。
+両方ともtyped-observation-v2、warmup 5回、測定30回、最小idle 1.1秒。
+再利用を先に実行した。
+
+| 接続方式 | 成功/試行 | p50 ms | p95 ms | 測定中の接続試行 | 要求/応答本文バイト |
+|---|---:|---:|---:|---:|---:|
+| [再利用](performance/v090-proxy-geometry-reuse-typed.json) | 30/30 | 210.320 | 1325.525 | 0 | 8696 / 6506 |
+| [毎回新規](performance/v090-proxy-geometry-new-typed.json) | 30/30 | 161.298 | 233.816 | 30 | 8696 / 6506 |
+
+失敗・rate limit拒否なし。どちらもp95暫定200ms未達、p99はサンプル不足。
+同一release内の逐次接続方式比較であり、release間比較でも再利用が遅延原因と
+いう証拠でもない。並行利用・host負荷は統制していないため、
+隔離負荷で順序を交互にして再測定する。容量取得・候補版比較・区間特定・
+CPU/RSS・Tunnel/client費用は未測定。本番設定・実行バイナリ変更なし。
+
+### 候補版の共通ロック縮小
+
+native snapshotのraw ref重複確認・鍵付き要素digest計算をguard取得前へ移動。
+live context/session/observation照合、基準digest比較、refのatomic mint・基準確定は
+既存guard内を維持する。公開ref再マッピング、full/patch JSON生成、実符号化サイズ比較を
+guard解放後へ移動。HMAC鍵は不変で同一service clone間でのみ共有する。
+後続観測/epoch失効は次のguarded受付で引き続き有効。
+応答形式・ref権限・上限・fallback規則は変更しない。
+critical section内の処理削減は実装事実だが、lock保持時間・E2E改善率は未測定。
+browser projectionは別途実測・最適化対象とする。
+
 ## 残作業
 
-- 同じ条件で画面・容量の接続方式別測定を実施。
+- 画面の接続方式別測定を反復し、容量取得も同条件で測定。
 - 認証済みHub/fixture、Proxy、外部MCPの経路を区別し、モデル側処理も分離。
 - 既存OpenTelemetryにpayload非保持の区間計測を追加（受付、認可、キュー、通信、
   永続化、バックエンド、符号化）。別クロックの時刻を減算せず、不明区間は明示。
