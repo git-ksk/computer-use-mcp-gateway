@@ -65,3 +65,29 @@ Browser transfer is complete only while all of the following remain true:
 - V1 production and Cloudflare routing remain unchanged until the separate final V2 cutover decision.
 
 PR #44 remains Draft and unmerged after this acceptance.
+
+### Reclamation failure semantics (#437)
+
+Agent-private staging revokes a handle independently of filesystem deletion.
+If removal fails, its existing record remains as a reclamation obligation;
+retired upload and pending download handles cannot resolve, finalize, or
+be consumed again. Failed post-creation cleanup is likewise retained, and
+failed replacement deletion retains the previous completed download record.
+Retained records still count against the existing per-context transfer
+limits. A completed semantic upload is not converted into a replayable
+failure merely because its private file could not be deleted.
+
+Context and generation cleanup attempt all matching records, remove only
+successfully reclaimed records (including already absent directories), and
+return an I/O failure if any remain. Agent's existing signed cleanup
+acknowledgement therefore reports failure rather than confirmed
+reclamation. Authenticated reconnect retains the existing cleanup-all gate
+before accepting new commands. No automatic user-action retry.
+
+Injected removal-error regressions cover partial context cleanup, unaffected
+other contexts, one-shot consumption despite failed deletion, pending and
+completed downloads, and subsequent successful reclamation. They do not
+prove real OS failure injection or end-to-end cleanup-intent delivery.
+Loss of a close/expiry request before Hub inbox insertion and bounded
+cross-context retention under repeated failures remain #437 acceptance
+work; do not claim this increment guarantees all backend cleanup.

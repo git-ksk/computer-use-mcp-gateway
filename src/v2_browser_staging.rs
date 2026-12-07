@@ -160,6 +160,7 @@ struct UploadInner {
 }
 
 struct StagedUploadRecord {
+    retired: bool,
     context_id: String,
     device_generation: u64,
     capability_revision: u64,
@@ -286,9 +287,9 @@ impl BrowserUploadStagingBroker {
             .map_err(|_| BrowserUploadStagingError::Io)?;
         let directory = inner.root.join(&handle);
         fs::create_dir(&directory).map_err(|_| BrowserUploadStagingError::Io)?;
-        harden_directory_permissions(&directory).map_err(|_| BrowserUploadStagingError::Io)?;
         let path = directory.join(file_name);
         let write_result = (|| {
+            harden_directory_permissions(&directory).map_err(|_| BrowserUploadStagingError::Io)?;
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
             harden_file_open_options(&mut options);
@@ -304,13 +305,27 @@ impl BrowserUploadStagingBroker {
         let canonical_path = match write_result {
             Ok(path) => path,
             Err(error) => {
-                let _ = fs::remove_dir_all(&directory);
+                if remove_private_root(&directory).is_err() {
+                    let canonical_path = inner.canonical_root.join(&handle).join(file_name);
+                    inner.records.insert(
+                        handle,
+                        StagedUploadRecord {
+                            retired: true,
+                            context_id: context_id.to_owned(),
+                            device_generation,
+                            capability_revision,
+                            canonical_path,
+                            bytes: expected_bytes,
+                        },
+                    );
+                }
                 return Err(error);
             }
         };
         inner.records.insert(
             handle.clone(),
             StagedUploadRecord {
+                retired: false,
                 context_id: context_id.to_owned(),
                 device_generation,
                 capability_revision,
@@ -361,6 +376,23 @@ impl BrowserUploadStagingBroker {
         device_generation: u64,
         capability_revision: u64,
     ) -> Result<(), BrowserUploadStagingError> {
+        self.consume_handles_with(
+            handles,
+            context_id,
+            device_generation,
+            capability_revision,
+            remove_private_root,
+        )
+    }
+
+    fn consume_handles_with(
+        &self,
+        handles: &[String],
+        context_id: &str,
+        device_generation: u64,
+        capability_revision: u64,
+        mut remove: impl FnMut(&Path) -> Result<(), PrivateRootError>,
+    ) -> Result<(), BrowserUploadStagingError> {
         let mut inner = self
             .inner
             .lock()
@@ -373,48 +405,65 @@ impl BrowserUploadStagingBroker {
             validate_upload_record(record, context_id, device_generation, capability_revision)?;
         }
         for handle in handles {
-            if let Some(record) = inner.records.remove(handle)
-                && let Some(directory) = record.canonical_path.parent()
-            {
-                let _ = fs::remove_dir_all(directory);
+            if let Some(record) = inner.records.get_mut(handle) {
+                record.retired = true;
+                if record
+                    .canonical_path
+                    .parent()
+                    .is_some_and(|directory| remove(directory).is_ok())
+                {
+                    inner.records.remove(handle);
+                } else {
+                    // Keep the reclamation obligation and consumed state,
+                    // but do not turn a completed upload into a replayable
+                    // action failure merely because cleanup failed.
+                    tracing::warn!(
+                        event = "v2_browser_upload_retirement_cleanup_failed",
+                        error_code = "browser_upload_staging_io",
+                        "consumed upload retained for cleanup without exposing its identity"
+                    );
+                }
             }
         }
         Ok(())
     }
 
     pub fn cleanup_context(&self, context_id: &str) -> Result<(), BrowserUploadStagingError> {
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| BrowserUploadStagingError::Io)?;
-        let handles: Vec<_> = inner
-            .records
-            .iter()
-            .filter(|(_, record)| record.context_id == context_id)
-            .map(|(handle, _)| handle.clone())
-            .collect();
-        for handle in handles {
-            if let Some(record) = inner.records.remove(&handle)
-                && let Some(directory) = record.canonical_path.parent()
-            {
-                let _ = fs::remove_dir_all(directory);
-            }
-        }
-        Ok(())
+        self.cleanup_records(Some(context_id), remove_private_root)
     }
 
     pub fn cleanup_all(&self) -> Result<(), BrowserUploadStagingError> {
+        self.cleanup_records(None, remove_private_root)
+    }
+
+    fn cleanup_records(
+        &self,
+        context_id: Option<&str>,
+        mut remove: impl FnMut(&Path) -> Result<(), PrivateRootError>,
+    ) -> Result<(), BrowserUploadStagingError> {
         let mut inner = self
             .inner
             .lock()
             .map_err(|_| BrowserUploadStagingError::Io)?;
-        for record in inner.records.values() {
-            if let Some(directory) = record.canonical_path.parent() {
-                let _ = fs::remove_dir_all(directory);
+        let mut failed = false;
+        inner.records.retain(|_, record| {
+            if context_id.is_some_and(|id| record.context_id != id) {
+                return true;
             }
+            // Revocation is independent of successful filesystem reclamation.
+            record.retired = true;
+            let removed = record
+                .canonical_path
+                .parent()
+                .is_some_and(|directory| remove(directory).is_ok());
+            failed |= !removed;
+            !removed
+        });
+        if failed {
+            Err(BrowserUploadStagingError::Io)
+        } else {
+            Ok(())
         }
-        inner.records.clear();
-        Ok(())
     }
 
     #[cfg(test)]
@@ -432,6 +481,9 @@ fn validate_upload_record(
     device_generation: u64,
     capability_revision: u64,
 ) -> Result<(), BrowserUploadStagingError> {
+    if record.retired {
+        return Err(BrowserUploadStagingError::UnknownHandle);
+    }
     if record.context_id != context_id {
         return Err(BrowserUploadStagingError::ContextMismatch);
     }
@@ -464,6 +516,7 @@ struct DownloadInner {
 
 #[derive(Clone)]
 struct PendingDownload {
+    retired: bool,
     context_id: String,
     device_generation: u64,
     capability_revision: u64,
@@ -632,20 +685,46 @@ impl BrowserDownloadStagingBroker {
         .map_err(|_| BrowserDownloadStagingError::Io)?;
         let directory = inner.root.join(&operation_handle);
         fs::create_dir(&directory).map_err(|_| BrowserDownloadStagingError::Io)?;
-        harden_directory_permissions(&directory).map_err(|_| BrowserDownloadStagingError::Io)?;
-        let canonical_directory =
-            fs::canonicalize(&directory).map_err(|_| BrowserDownloadStagingError::InvalidRoot)?;
-        if canonical_directory.parent() != Some(&inner.canonical_root) {
-            let _ = fs::remove_dir_all(&directory);
-            return Err(BrowserDownloadStagingError::InvalidRoot);
-        }
-        let canonical_root = canonical_directory
-            .to_str()
-            .ok_or(BrowserDownloadStagingError::InvalidRoot)?
-            .to_owned();
+        let preparation = (|| {
+            harden_directory_permissions(&directory)
+                .map_err(|_| BrowserDownloadStagingError::Io)?;
+            let canonical_directory = fs::canonicalize(&directory)
+                .map_err(|_| BrowserDownloadStagingError::InvalidRoot)?;
+            if canonical_directory.parent() != Some(&inner.canonical_root) {
+                return Err(BrowserDownloadStagingError::InvalidRoot);
+            }
+            let canonical_root = canonical_directory
+                .to_str()
+                .ok_or(BrowserDownloadStagingError::InvalidRoot)?
+                .to_owned();
+            Ok((canonical_directory, canonical_root))
+        })();
+        let (canonical_directory, canonical_root) = match preparation {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                if remove_private_root(&directory).is_err() {
+                    let directory = inner.canonical_root.join(&operation_handle);
+                    inner.pending.insert(
+                        operation_handle,
+                        PendingDownload {
+                            retired: true,
+                            context_id: context_id.to_owned(),
+                            device_generation,
+                            capability_revision,
+                            directory,
+                            destination_name: destination_name.to_owned(),
+                            max_bytes,
+                            overwrite,
+                        },
+                    );
+                }
+                return Err(error);
+            }
+        };
         inner.pending.insert(
             operation_handle.clone(),
             PendingDownload {
+                retired: false,
                 context_id: context_id.to_owned(),
                 device_generation,
                 capability_revision,
@@ -734,16 +813,24 @@ impl BrowserDownloadStagingBroker {
         } else {
             Vec::new()
         };
-        for handle in old_handles {
-            if let Some(record) = inner.completed.remove(&handle) {
-                let _ = fs::remove_dir_all(&record.directory);
-            }
-        }
-        inner.pending.remove(operation_handle);
         let handle = unique_handle("download_", |candidate| {
             inner.pending.contains_key(candidate) || inner.completed.contains_key(candidate)
         })
         .map_err(|_| BrowserDownloadStagingError::Io)?;
+        for old_handle in old_handles {
+            if let Some(record) = inner.completed.get(&old_handle) {
+                if remove_private_root(&record.directory).is_ok() {
+                    inner.completed.remove(&old_handle);
+                } else {
+                    tracing::warn!(
+                        event = "v2_browser_download_replacement_cleanup_failed",
+                        error_code = "browser_download_staging_io",
+                        "prior download retained for cleanup without exposing its identity"
+                    );
+                }
+            }
+        }
+        inner.pending.remove(operation_handle);
         inner.completed.insert(
             handle.clone(),
             CompletedDownload {
@@ -778,9 +865,11 @@ impl BrowserDownloadStagingBroker {
         validate_download_record(pending, context_id, device_generation, capability_revision)?;
         let pending = inner
             .pending
-            .remove(operation_handle)
-            .ok_or(BrowserDownloadStagingError::UnknownOperation)?;
-        let _ = fs::remove_dir_all(pending.directory);
+            .get_mut(operation_handle)
+            .expect("validated download remains present");
+        pending.retired = true;
+        remove_private_root(&pending.directory).map_err(|_| BrowserDownloadStagingError::Io)?;
+        inner.pending.remove(operation_handle);
         Ok(())
     }
 
@@ -788,55 +877,54 @@ impl BrowserDownloadStagingBroker {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
-        if let Some(pending) = inner.pending.remove(operation_handle) {
-            let _ = fs::remove_dir_all(pending.directory);
+        if let Some(pending) = inner.pending.get_mut(operation_handle) {
+            pending.retired = true;
+            if remove_private_root(&pending.directory).is_ok() {
+                inner.pending.remove(operation_handle);
+            }
         }
     }
 
     pub fn cleanup_context(&self, context_id: &str) -> Result<(), BrowserDownloadStagingError> {
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| BrowserDownloadStagingError::Io)?;
-        let pending: Vec<String> = inner
-            .pending
-            .iter()
-            .filter(|(_, record)| record.context_id == context_id)
-            .map(|(handle, _)| handle.clone())
-            .collect();
-        for handle in pending {
-            if let Some(record) = inner.pending.remove(&handle) {
-                let _ = fs::remove_dir_all(record.directory);
-            }
-        }
-        let completed: Vec<String> = inner
-            .completed
-            .iter()
-            .filter(|(_, record)| record.context_id == context_id)
-            .map(|(handle, _)| handle.clone())
-            .collect();
-        for handle in completed {
-            if let Some(record) = inner.completed.remove(&handle) {
-                let _ = fs::remove_dir_all(record.directory);
-            }
-        }
-        Ok(())
+        self.cleanup_records(Some(context_id), remove_private_root)
     }
 
     pub fn cleanup_all(&self) -> Result<(), BrowserDownloadStagingError> {
+        self.cleanup_records(None, remove_private_root)
+    }
+
+    fn cleanup_records(
+        &self,
+        context_id: Option<&str>,
+        mut remove: impl FnMut(&Path) -> Result<(), PrivateRootError>,
+    ) -> Result<(), BrowserDownloadStagingError> {
         let mut inner = self
             .inner
             .lock()
             .map_err(|_| BrowserDownloadStagingError::Io)?;
-        for record in inner.pending.values() {
-            let _ = fs::remove_dir_all(&record.directory);
+        let mut failed = false;
+        inner.pending.retain(|_, record| {
+            if context_id.is_some_and(|id| record.context_id != id) {
+                return true;
+            }
+            record.retired = true;
+            let removed = remove(&record.directory).is_ok();
+            failed |= !removed;
+            !removed
+        });
+        inner.completed.retain(|_, record| {
+            if context_id.is_some_and(|id| record.context_id != id) {
+                return true;
+            }
+            let removed = remove(&record.directory).is_ok();
+            failed |= !removed;
+            !removed
+        });
+        if failed {
+            Err(BrowserDownloadStagingError::Io)
+        } else {
+            Ok(())
         }
-        for record in inner.completed.values() {
-            let _ = fs::remove_dir_all(&record.directory);
-        }
-        inner.pending.clear();
-        inner.completed.clear();
-        Ok(())
     }
 
     #[cfg(test)]
@@ -862,6 +950,9 @@ fn validate_download_record(
     device_generation: u64,
     capability_revision: u64,
 ) -> Result<(), BrowserDownloadStagingError> {
+    if record.retired {
+        return Err(BrowserDownloadStagingError::UnknownOperation);
+    }
     if record.context_id != context_id {
         return Err(BrowserDownloadStagingError::ContextMismatch);
     }
@@ -1303,6 +1394,148 @@ mod tests {
             ),
             Err(BrowserUploadStagingError::FileTooLarge)
         );
+        let _ = fs::remove_dir_all(state);
+    }
+
+    #[test]
+    fn failed_context_reclamation_retains_only_retired_upload_authority() {
+        let state = root();
+        fs::create_dir_all(&state).unwrap();
+        let broker = BrowserUploadStagingBroker::new(&state).unwrap();
+        let failed = broker
+            .stage(CONTEXT, 3, 7, "a.bin", &STANDARD.encode(b"abc"), 3)
+            .unwrap();
+        let removed = broker
+            .stage(CONTEXT, 3, 7, "b.bin", &STANDARD.encode(b"abc"), 3)
+            .unwrap();
+        let other = "ctx_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let unaffected = broker
+            .stage(other, 3, 7, "c.bin", &STANDARD.encode(b"abc"), 3)
+            .unwrap();
+        let failed_directory = PathBuf::from(
+            broker
+                .resolve(&failed.handle, CONTEXT, 3, 7)
+                .unwrap()
+                .canonical_path,
+        )
+        .parent()
+        .unwrap()
+        .to_owned();
+        assert_eq!(
+            broker.cleanup_records(Some(CONTEXT), |path| {
+                if path == failed_directory {
+                    Err(PrivateRootError::Io(std::io::ErrorKind::PermissionDenied))
+                } else {
+                    remove_private_root(path)
+                }
+            }),
+            Err(BrowserUploadStagingError::Io)
+        );
+        assert_eq!(broker.len(), 2);
+        assert!(failed_directory.exists());
+        for item in [&failed, &removed] {
+            assert_eq!(
+                broker.resolve(&item.handle, CONTEXT, 3, 7),
+                Err(BrowserUploadStagingError::UnknownHandle)
+            );
+        }
+        assert!(broker.resolve(&unaffected.handle, other, 3, 7).is_ok());
+        assert_eq!(
+            broker.cleanup_records(None, |_| Err(PrivateRootError::Io(
+                std::io::ErrorKind::PermissionDenied
+            ))),
+            Err(BrowserUploadStagingError::Io)
+        );
+        assert_eq!(
+            broker.resolve(&unaffected.handle, other, 3, 7),
+            Err(BrowserUploadStagingError::UnknownHandle)
+        );
+        broker.cleanup_all().unwrap();
+        assert_eq!(broker.len(), 0);
+        assert!(!failed_directory.exists());
+        broker.cleanup_all().unwrap();
+        let _ = fs::remove_dir_all(state);
+    }
+
+    #[test]
+    fn upload_consumption_remains_one_shot_when_filesystem_reclamation_fails() {
+        let state = root();
+        fs::create_dir_all(&state).unwrap();
+        let broker = BrowserUploadStagingBroker::new(&state).unwrap();
+        let staged = broker
+            .stage(CONTEXT, 3, 7, "payload.bin", &STANDARD.encode(b"abc"), 3)
+            .unwrap();
+        let handles = [staged.handle.clone()];
+        // Success of an already-completed semantic operation is independent
+        // of deletion. The consumed record remains only for cleanup.
+        broker
+            .consume_handles_with(&handles, CONTEXT, 3, 7, |_| {
+                Err(PrivateRootError::Io(std::io::ErrorKind::PermissionDenied))
+            })
+            .unwrap();
+        assert_eq!(broker.len(), 1);
+        assert_eq!(
+            broker.resolve(&staged.handle, CONTEXT, 3, 7),
+            Err(BrowserUploadStagingError::UnknownHandle)
+        );
+        assert_eq!(
+            broker.consume_handles(&handles, CONTEXT, 3, 7),
+            Err(BrowserUploadStagingError::UnknownHandle)
+        );
+        broker.cleanup_context(CONTEXT).unwrap();
+        assert_eq!(broker.len(), 0);
+        let _ = fs::remove_dir_all(state);
+    }
+
+    #[test]
+    fn failed_download_reclamation_retains_pending_and_completed_records_without_authority() {
+        let state = root();
+        fs::create_dir_all(&state).unwrap();
+        let broker = BrowserDownloadStagingBroker::new(&state).unwrap();
+        let pending = broker
+            .prepare(CONTEXT, 2, 5, "pending.txt", 1024, false)
+            .unwrap();
+        let completed = broker
+            .prepare(CONTEXT, 2, 5, "completed.txt", 1024, false)
+            .unwrap();
+        fs::write(
+            Path::new(completed.canonical_root()).join("fixture"),
+            b"hello",
+        )
+        .unwrap();
+        broker
+            .finalize(completed.operation_handle(), CONTEXT, 2, 5, "fixture", 5)
+            .unwrap();
+        let other = "ctx_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let unaffected = broker
+            .prepare(other, 2, 5, "other.txt", 1024, false)
+            .unwrap();
+        assert_eq!(
+            broker.cleanup_records(Some(CONTEXT), |_| Err(PrivateRootError::Io(
+                std::io::ErrorKind::PermissionDenied
+            ))),
+            Err(BrowserDownloadStagingError::Io)
+        );
+        assert_eq!(broker.pending_len(), 2);
+        assert_eq!(broker.completed_len(), 1);
+        fs::write(
+            Path::new(pending.canonical_root()).join("fixture"),
+            b"hello",
+        )
+        .unwrap();
+        assert_eq!(
+            broker.finalize(pending.operation_handle(), CONTEXT, 2, 5, "fixture", 5),
+            Err(BrowserDownloadStagingError::UnknownOperation)
+        );
+        assert!(Path::new(unaffected.canonical_root()).exists());
+        broker.cleanup_context(CONTEXT).unwrap();
+        assert_eq!(broker.pending_len(), 1);
+        assert_eq!(broker.completed_len(), 0);
+        assert!(!Path::new(pending.canonical_root()).exists());
+        assert!(!Path::new(completed.canonical_root()).exists());
+        broker.cleanup_all().unwrap();
+        assert_eq!(broker.pending_len(), 0);
+        broker.cleanup_all().unwrap();
         let _ = fs::remove_dir_all(state);
     }
 
