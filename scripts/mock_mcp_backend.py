@@ -538,10 +538,19 @@ def handle_request(message: dict) -> None:
                 )
                 return
             if name == "end_session" and isinstance(session, str):
-                ENDED_SESSIONS.add(session)
                 if CLEANUP_FIXTURE_DIR:
-                    with (Path(CLEANUP_FIXTURE_DIR) / "events").open("a", encoding="utf-8") as log:
+                    root = Path(CLEANUP_FIXTURE_DIR)
+                    target = root / "retry-target"
+                    if target.exists() and target.read_text(encoding="utf-8") == session:
+                        first = root / "retry-first-failed"
+                        if not first.exists():
+                            first.touch()
+                            result(request_id, {"content": [{"type": "text", "text": "fixture end failure"}], "isError": True})
+                            return
+                        (root / "retry-ended").touch()
+                    with (root / "events").open("a", encoding="utf-8") as log:
                         log.write("end-session\n")
+                ENDED_SESSIONS.add(session)
             elif name == "start_session" and isinstance(session, str):
                 ENDED_SESSIONS.discard(session)
             touch(

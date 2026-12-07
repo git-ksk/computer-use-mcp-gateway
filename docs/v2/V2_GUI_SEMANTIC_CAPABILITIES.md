@@ -323,15 +323,27 @@ insertion is nonblocking; explicit close waits at most 30 seconds and
 otherwise reports backend_session_ended=false. Lazy expiry does not
 await backend I/O. A cloned watch receiver lets explicit close await
 signed acknowledgement without holding the registry lock. Subsequent
-context activity harvests the authoritative receiver and retries only
+context activity harvests the authoritative receiver and retries
 proven pre-dispatch capacity refusal. Lost delivery or a failed ACK
-remains unconfirmed, not silently discarded or replayed. Active and
-retired contexts share a 128-entry service bound; exhaustion rejects
-new contexts. This is an in-memory, fail-closed bound, not durable or
-autonomous recovery: with no subsequent context activity pending
-requests may remain pending, and unconfirmed entries require a proven
-recovery path. Reconnect/backend-session reclamation and recovery of
-that capacity remain acceptance work (#437).
+remains unconfirmed in the original generation. A later authenticated
+generation may resubmit the exact retired context's idempotent end
+control; the Hub checks the generation fence at inbox insertion.
+Stateful adapters must implement idempotent end without creating or
+reviving authority. The pinned Cua 0.19.3 core explicitly deduplicates
+end hooks and its end tool returns inactive for the requested label:
+[session implementation](https://github.com/trycua/cua/blob/a1672e7b11951275ecfba3384264d4530185d0db/libs/cua-driver/rust/crates/cua-driver-core/src/session.rs#L554-L595)
+and [end tool](https://github.com/trycua/cua/blob/a1672e7b11951275ecfba3384264d4530185d0db/libs/cua-driver/rust/crates/cua-driver-core/src/session_tools.rs#L246-L273).
+The Agent's existing generation staging cleanup still runs before
+processing commands. Neither generation change alone nor retry insertion
+is proof of successful cleanup; a positive signed ACK releases capacity.
+No semantic operation is replayed and quarantine is unchanged.
+Active and retired contexts share a 128-entry service bound; exhaustion
+rejects new contexts and allocation refuses retired-ID collisions.
+This is an in-memory, fail-closed bound, not durable or autonomous
+recovery: with no subsequent context activity pending requests may remain
+pending. Repeated failure remains bounded and requires operator recovery
+if a newer generation cannot reclaim the exact old context. A physical
+provider lifecycle and caller-loss/resource acceptance remain #437 work.
 
 
 ### Shared device observation retirement

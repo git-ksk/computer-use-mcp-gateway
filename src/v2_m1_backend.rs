@@ -112,8 +112,12 @@ pub trait ComputerUseBackendAdapter: Send + Sync {
     async fn shutdown(&self) -> Result<(), M1BackendError>;
 
     /// Tear down backend-owned state for a CUMG interaction context. This is
-    /// executor lifecycle, not a northbound semantic capability. Stateless
-    /// backends may keep the default no-op implementation.
+    /// executor lifecycle, not a northbound semantic capability. End must be
+    /// idempotent for an exact context, including an absent/already ended
+    /// context, and must not create or revive context authority. CUMG may
+    /// repeat this lifecycle control in a newer authenticated generation
+    /// after an unconfirmed acknowledgement. Stateful adapters must prove
+    /// this contract; stateless backends may keep the default no-op.
     async fn end_interaction_session(&self, _context_id: &str) -> Result<(), M1BackendError> {
         Ok(())
     }

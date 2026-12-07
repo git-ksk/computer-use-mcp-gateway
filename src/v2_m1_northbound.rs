@@ -1143,8 +1143,13 @@ const MAX_TRACKED_INTERACTION_CONTEXTS: usize = 128;
 
 enum ContextCleanupState {
     Pending,
-    Submitted(crate::v2_m1_hub::BackendCleanupReceiver),
-    Unconfirmed,
+    Submitted {
+        generation: u64,
+        receiver: crate::v2_m1_hub::BackendCleanupReceiver,
+    },
+    Unconfirmed {
+        generation: u64,
+    },
 }
 
 struct RetiredInteractionContext {
@@ -1419,15 +1424,15 @@ impl NorthboundInteractionState {
         self.contexts.len().saturating_add(self.retired.len()) < MAX_TRACKED_INTERACTION_CONTEXTS
     }
 
-    // Never retry an already submitted request without proof that replay of
-    // the lifecycle operation is safe. A pre-insertion Busy/offline is
-    // different: the request has not entered the Hub inbox.
+    // Retry only a proven pre-dispatch refusal or exact retired-context
+    // cleanup on a newer authenticated generation. Backend lifecycle end
+    // is idempotent by adapter contract; no semantic action is replayed.
     fn poll_cleanup(&mut self, hub: &HubHandle, coordinator: Option<&HandoffCoordinator>) {
-        self.poll_cleanup_with(|id| {
+        self.poll_cleanup_with(|id, after_generation| {
             if let Some(coordinator) = coordinator {
                 coordinator.invalidate_context(id.as_str());
             }
-            hub.try_end_backend_interaction_session(id.as_str().to_owned())
+            hub.try_end_backend_interaction_session(id.as_str().to_owned(), after_generation)
         });
     }
 
@@ -1435,28 +1440,35 @@ impl NorthboundInteractionState {
         &mut self,
         mut submit: impl FnMut(
             &InteractionContextId,
-        )
-            -> Result<crate::v2_m1_hub::BackendCleanupReceiver, HubCommandError>,
+            Option<u64>,
+        ) -> Result<
+            (u64, crate::v2_m1_hub::BackendCleanupReceiver),
+            HubCommandError,
+        >,
     ) {
         self.retired.retain(|id, record| {
             match &mut record.cleanup {
-                ContextCleanupState::Pending => {
-                    if let Ok(receiver) = submit(id) {
-                        record.cleanup = ContextCleanupState::Submitted(receiver);
+                ContextCleanupState::Pending | ContextCleanupState::Unconfirmed { .. } => {
+                    let after_generation = match &record.cleanup {
+                        ContextCleanupState::Unconfirmed { generation } => Some(*generation),
+                        _ => None,
+                    };
+                    if let Ok((generation, receiver)) = submit(id, after_generation) {
+                        record.cleanup = ContextCleanupState::Submitted { generation, receiver };
                     }
                     true
                 }
-                ContextCleanupState::Submitted(receiver) => {
+                ContextCleanupState::Submitted { generation, receiver } => {
                     let outcome = match &*receiver.borrow() {
                         Some(Ok(true)) => return false,
                         // Hub's bounded control queue rejected before sending.
                         Some(Err(HubCommandError::Busy)) => Some(ContextCleanupState::Pending),
-                        Some(_) => Some(ContextCleanupState::Unconfirmed),
-                        None if receiver.has_changed().is_err() => Some(ContextCleanupState::Unconfirmed),
+                        Some(_) => Some(ContextCleanupState::Unconfirmed { generation: *generation }),
+                        None if receiver.has_changed().is_err() => Some(ContextCleanupState::Unconfirmed { generation: *generation }),
                         None => None,
                     };
                     if let Some(outcome) = outcome {
-                        if matches!(outcome, ContextCleanupState::Unconfirmed) {
+                        if matches!(outcome, ContextCleanupState::Unconfirmed { .. }) {
                             tracing::warn!(event = "v2_backend_session_cleanup_unconfirmed",
                                 "retaining an unconfirmed cleanup obligation without logging its identity");
                         }
@@ -1464,7 +1476,6 @@ impl NorthboundInteractionState {
                     }
                     true
                 }
-                ContextCleanupState::Unconfirmed => true,
             }
         });
     }
@@ -1797,7 +1808,7 @@ impl V2NorthboundMcp {
                     "interaction_context_unavailable",
                 ));
             }
-            state
+            let binding = state
                 .contexts
                 .open(
                     principal,
@@ -1811,7 +1822,17 @@ impl V2NorthboundMcp {
                         "Interaction context could not be opened",
                         "interaction_context_unavailable",
                     )
-                })
+                })?;
+            if state.retired.contains_key(&binding.id) {
+                let _ = state
+                    .contexts
+                    .close(&binding.id, principal, self.hub.device_id());
+                return Err(semantic_refusal_error(
+                    "Interaction context identifier unavailable",
+                    "interaction_context_unavailable",
+                ));
+            }
+            Ok(binding)
         })
         .await
     }
@@ -1929,8 +1950,10 @@ impl V2NorthboundMcp {
                     state.poll_cleanup(&self.hub, self.handoff_coordinator.as_deref());
                     match state.retired.get(&id).map(|record| &record.cleanup) {
                         None => return true,
-                        Some(ContextCleanupState::Unconfirmed) => return false,
-                        Some(ContextCleanupState::Submitted(receiver)) => Some(receiver.clone()),
+                        Some(ContextCleanupState::Unconfirmed { .. }) => return false,
+                        Some(ContextCleanupState::Submitted { receiver, .. }) => {
+                            Some(receiver.clone())
+                        }
                         Some(ContextCleanupState::Pending) => None,
                     }
                 };
@@ -11282,26 +11305,26 @@ mod tests {
             .unwrap();
         state.retire_context(&context.id);
         assert_eq!(state.retired.len(), 1);
-        state.poll_cleanup_with(|_| Err(HubCommandError::Busy));
+        state.poll_cleanup_with(|_, _| Err(HubCommandError::Busy));
         assert!(matches!(
             state.retired[&context.id].cleanup,
             ContextCleanupState::Pending
         ));
         let (sender, receiver) = tokio::sync::watch::channel(None);
-        state.poll_cleanup_with(|_| Ok(receiver.clone()));
+        state.poll_cleanup_with(|_, _| Ok((1, receiver.clone())));
         drop(receiver);
-        state.poll_cleanup_with(|_| panic!("must not resubmit"));
+        state.poll_cleanup_with(|_, _| panic!("must not resubmit"));
         sender.send(Some(Err(HubCommandError::Busy))).unwrap();
-        state.poll_cleanup_with(|_| panic!("must not submit while harvesting"));
+        state.poll_cleanup_with(|_, _| panic!("must not submit while harvesting"));
         assert!(matches!(
             state.retired[&context.id].cleanup,
             ContextCleanupState::Pending
         ));
         let (sender, receiver) = tokio::sync::watch::channel(None);
-        state.poll_cleanup_with(|_| Ok(receiver.clone()));
+        state.poll_cleanup_with(|_, _| Ok((1, receiver.clone())));
         sender.send(Some(Ok(true))).unwrap();
         drop(sender);
-        state.poll_cleanup_with(|_| panic!("must not resubmit confirmed cleanup"));
+        state.poll_cleanup_with(|_, _| panic!("must not resubmit confirmed cleanup"));
         assert!(state.retired.is_empty());
 
         let lost = state.contexts.open(&principal, "device", 1, 2, 1).unwrap();
@@ -11311,14 +11334,40 @@ mod tests {
             .unwrap();
         state.retire_context(&lost.id);
         let (sender, receiver) = tokio::sync::watch::channel(None);
-        state.poll_cleanup_with(|_| Ok(receiver.clone()));
+        state.poll_cleanup_with(|_, _| Ok((1, receiver.clone())));
         drop(sender);
-        state.poll_cleanup_with(|_| panic!("must not replay unknown delivery"));
+        state.poll_cleanup_with(|_, _| panic!("must not replay unknown delivery"));
         assert!(matches!(
             state.retired[&lost.id].cleanup,
-            ContextCleanupState::Unconfirmed
+            ContextCleanupState::Unconfirmed { generation: 1 }
         ));
-        for index in 0..MAX_TRACKED_INTERACTION_CONTEXTS - 1 {
+        state.poll_cleanup_with(|id, after| {
+            assert_eq!(id, &lost.id);
+            assert_eq!(after, Some(1));
+            Err(HubCommandError::SessionSuperseded)
+        });
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        state.poll_cleanup_with(|id, after| {
+            assert_eq!(id, &lost.id);
+            assert_eq!(after, Some(1));
+            Ok((2, receiver.clone()))
+        });
+        sender.send(Some(Ok(false))).unwrap();
+        state.poll_cleanup_with(|_, _| panic!("must harvest before retry"));
+        assert!(matches!(
+            state.retired[&lost.id].cleanup,
+            ContextCleanupState::Unconfirmed { generation: 2 }
+        ));
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        state.poll_cleanup_with(|id, after| {
+            assert_eq!(id, &lost.id);
+            assert_eq!(after, Some(2));
+            Ok((3, receiver.clone()))
+        });
+        sender.send(Some(Ok(true))).unwrap();
+        state.poll_cleanup_with(|_, _| panic!("must not replay confirmed cleanup"));
+        assert!(state.retired.is_empty());
+        for index in 0..MAX_TRACKED_INTERACTION_CONTEXTS {
             let id = InteractionContextId::parse(&format!("ctx_{index:032x}")).unwrap();
             state.retire_context(&id);
         }

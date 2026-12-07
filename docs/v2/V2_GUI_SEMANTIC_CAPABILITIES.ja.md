@@ -245,12 +245,20 @@ backend_session_endedをtrueとする。semantic commandを再試行しない。
 終了したContextのcleanup intentは既存northbound registryで保持し、
 HTTP要求の寿命に依存させない。受付はnonblocking、明示closeのACK待ちは最大30秒。
 期限切れ処理はbackend I/Oを待たず、明示closeもregistry lock外でwatch receiverを待つ。
-後続Context操作でACKを回収し、送信前の容量拒否のみ再受付する。
-通信断・失敗ACKは未確認のまま保持し、自動再実行しない。
-active/retired Context合計128件で新規Contextを拒否する。
+後続Context操作でACKを回収し、送信前の容量拒否は再受付する。
+通信断・失敗ACKは同一generationでは未確認のまま保持する。
+新しい認証済みgenerationでは、同一の終了済みContext IDに限定して冪等なendを再受付可能。
+Hub inbox挿入時にgenerationを確認し、別Contextの権限を復活させない。
+固定Cua 0.19.3のsession.rsではend hookをdeduplicateし、
+session_tools.rsのend_sessionは指定labelのinactiveを返すことを確認済み
+（固定commit a1672e7b11951275ecfba3384264d4530185d0db）。
+stateful adapterには同じ冪等なlifecycle契約を要求する。
+Agentの既存generation staging cleanupを維持し、世代変更だけで成功とはみなさず、
+署名付き成功ACKでのみ容量を解放する。semantic operationの再実行・quarantine解除は行わない。
+active/retired Context合計128件で新規Contextを拒否し、retired ID衝突も拒否する。
 process-localのfail-closed上限であり、永続化・自律的回復ではない。
-後続Context操作がなければpendingは残り得る。未確認容量の安全な回復、
-再接続時のbackend session回収は#437受入残作業。
+後続Context操作がなければpendingは残り得る。新世代でも回収失敗が続く場合は
+運用回復が必要。実provider lifecycle、caller喪失・resource実測は#437受入残作業。
 
 
 ## 端末内の共通観測失効

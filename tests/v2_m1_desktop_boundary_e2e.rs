@@ -1037,6 +1037,19 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
         )
         .await?,
     )?;
+    // Fail an exact context's provider cleanup in this generation. A
+    // later generation may reclaim only that retired identity.
+    let retry_context = payload(rpc("open_interaction_context", json!({})).await?)?;
+    let retry_id = retry_context["context_id"]
+        .as_str()
+        .context("retry context")?;
+    std::fs::write(cleanup_fixture.join("retry-target"), retry_id)?;
+    let failed_cleanup =
+        payload(rpc("close_interaction_context", json!({"context_id":retry_id})).await?)?;
+    assert_eq!(failed_cleanup["closed"], true);
+    assert_eq!(failed_cleanup["backend_session_ended"], false);
+    assert!(cleanup_fixture.join("retry-first-failed").exists());
+    assert!(!cleanup_fixture.join("retry-ended").exists());
     // Lose an HTTP response after the read-only inspection has completed.
     // The fixture holds only the response, not the Hub/Agent execution lane.
     let before_reconnect = payload(
@@ -1070,6 +1083,10 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
     release_response.notify_one();
     assert!(handle.desktop_quarantine().await.is_none());
 
+    assert!(
+        !cleanup_fixture.join("retry-ended").exists(),
+        "same-generation cleanup must not replay"
+    );
     // Force the isolated Agent stream closed, without draining the Hub.
     // The reconnect must fence both known and lost-response contexts.
     assert!(handle.close_live_session_for_shutdown().await);
@@ -1095,6 +1112,25 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
         .await?,
     )?;
     assert_eq!(fresh["device_generation"], generation);
+    tokio::time::timeout(E2E_EVENTUALLY, async {
+        while !cleanup_fixture.join("retry-ended").exists() {
+            // Normal context activity drives the bounded lifecycle inbox.
+            let probe = rpc("inspect_window", json!({"context_id":fresh["context_id"],"process_id":101,"window_id":77,"include_screenshot":false})).await?;
+            assert_eq!(payload(probe)?["type"], "window_snapshot");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<(), anyhow::Error>(())
+    }).await.context("retired cleanup not recovered after reconnect")??;
+    let retired_probe = rpc(
+        "inspect_window",
+        json!({"context_id":retry_id,"process_id":101,"window_id":77,"include_screenshot":false}),
+    )
+    .await?;
+    assert!(
+        retired_probe
+            .to_string()
+            .contains("interaction_context_stale")
+    );
     // Concurrent stale and current-context calls must not destroy the fresh one.
     let (stale, current) = tokio::join!(
         rpc(

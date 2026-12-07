@@ -4408,7 +4408,8 @@ impl HubHandle {
     pub(crate) fn try_end_backend_interaction_session(
         &self,
         context_id: String,
-    ) -> Result<BackendCleanupReceiver, HubCommandError> {
+        after_generation: Option<u64>,
+    ) -> Result<(u64, BackendCleanupReceiver), HubCommandError> {
         let (reply, receiver) = watch::channel(None);
         let live = self
             .inner
@@ -4416,6 +4417,9 @@ impl HubHandle {
             .try_lock()
             .map_err(|_| HubCommandError::Busy)?;
         let session = live.as_ref().ok_or(HubCommandError::AgentOffline)?;
+        if after_generation.is_some_and(|prior| session.generation <= prior) {
+            return Err(HubCommandError::SessionSuperseded);
+        }
         session
             .command_tx
             .try_send(HubRequest::EndBackendSession { context_id, reply })
@@ -4423,7 +4427,7 @@ impl HubHandle {
                 mpsc::error::TrySendError::Full(_) => HubCommandError::Busy,
                 mpsc::error::TrySendError::Closed(_) => HubCommandError::AgentOffline,
             })?;
-        Ok(receiver)
+        Ok((session.generation, receiver))
     }
 
     pub async fn cancel(
