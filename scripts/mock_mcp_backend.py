@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic stdio MCP backend used only by V1 gateway quality tests.
+"""Deterministic stdio MCP backend shared by V1 and V2 contract tests.
 
 It deliberately implements a tiny tools-only surface:
 - noop: immediate, side-effect-free success
@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 PROTOCOL_VERSION = "2025-11-25"
@@ -26,7 +27,13 @@ ARGS_MARKER: str | None = None
 SLOW_LIST_APPS = False
 SLOW_TYPE_TEXT = False
 FAIL_START_SESSION = False
+FAIL_INSPECT_WINDOW_ID: int | None = None
 VERIFY_MARKER: str | None = None
+ACTION_VERIFY_LOG: str | None = None
+FAIL_VERIFY_WINDOW_ID: int | None = None
+FAIL_ACTION_WINDOW_ID: int | None = None
+DELTA_STATE_FILE: str | None = None
+CLEANUP_FIXTURE_DIR: str | None = None
 ENDED_SESSIONS: set[str] = set()
 
 
@@ -38,7 +45,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--slow-list-apps", action="store_true")
     parser.add_argument("--slow-type-text", action="store_true")
     parser.add_argument("--fail-start-session", action="store_true")
+    parser.add_argument("--fail-inspect-window-id", type=int)
     parser.add_argument("--verify-marker")
+    parser.add_argument("--action-verify-log")
+    parser.add_argument("--fail-verify-window-id", type=int)
+    parser.add_argument("--fail-action-window-id", type=int)
+    parser.add_argument("--delta-state-file")
+    parser.add_argument("--cleanup-fixture-dir")
     return parser.parse_args()
 
 
@@ -54,6 +67,14 @@ def touch(path: str | None, text: str) -> None:
     temporary = marker.with_name(f"{marker.name}.{os.getpid()}.tmp")
     temporary.write_text(text, encoding="utf-8")
     temporary.replace(marker)
+
+
+def log_action_verify(name: str, arguments: dict) -> None:
+    if ACTION_VERIFY_LOG:
+        # Fixture only: count invocations and exact target, never input text.
+        with open(ACTION_VERIFY_LOG, "a", encoding="utf-8") as log:
+            log.write(json.dumps({"tool": name, "pid": arguments.get("pid"),
+                                  "window_id": arguments.get("window_id")}) + "\n")
 
 
 def result(request_id: object, payload: dict) -> None:
@@ -311,6 +332,7 @@ def handle_request(message: dict) -> None:
             return
         if name == "type_text":
             arguments = params.get("arguments") or {}
+            log_action_verify(name, arguments)
             touch(
                 ARGS_MARKER,
                 json.dumps(arguments, sort_keys=True, separators=(",", ":")),
@@ -379,6 +401,21 @@ def handle_request(message: dict) -> None:
             return
         if name == "get_window_state":
             arguments = params.get("arguments") or {}
+            if CLEANUP_FIXTURE_DIR and arguments.get("window_id") in (94, 95):
+                root = Path(CLEANUP_FIXTURE_DIR)
+                window = arguments["window_id"]
+                with (root / "events").open("a", encoding="utf-8") as log:
+                    log.write(f"inspect-{window}\n")
+                if window == 95:
+                    deadline = time.monotonic() + 8
+                    while not (root / "release").exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    if not (root / "release").exists():
+                        result(request_id, {"content": [{"type": "text", "text": "fixture gate timeout"}], "isError": True})
+                        return
+            if FAIL_INSPECT_WINDOW_ID is not None and arguments.get("window_id") == FAIL_INSPECT_WINDOW_ID:
+                result(request_id, {"content": [{"type": "text", "text": "fixture inspection refused"}], "isError": True})
+                return
             content = []
             structured = {
                 "pid": arguments.get("pid", 101),
@@ -407,6 +444,24 @@ def handle_request(message: dict) -> None:
                     },
                 ],
             }
+            if DELTA_STATE_FILE and arguments.get("window_id") == 88:
+                mode = Path(DELTA_STATE_FILE).read_text(encoding="utf-8").strip()
+                for i in range(2, 13 if mode == "extra" else 12):
+                    structured["elements"].append({
+                        "depth": 1, "element_index": i,
+                        "element_token": f"sfixture1:{i}", "parent_index": 0,
+                        "role": "AXButton", "label": f"Fixture item {i}",
+                        "enabled": True, "selected": False,
+                    })
+                if mode == "changed":
+                    structured["elements"][2]["label"] = "Updated fixture item"
+                if mode == "incomplete":
+                    structured["elements_complete"] = False
+                # Honor the requested bound and model an incomplete result.
+                max_elements = arguments.get("max_elements", 512)
+                if len(structured["elements"]) > max_elements:
+                    structured["elements"] = structured["elements"][:max_elements]
+                    structured["elements_complete"] = False
             if arguments.get("include_screenshot", True):
                 content.append({"type": "image", "data": "iVBORw0KGgoAAAANSUhEUgAAAOYAAAGY", "mimeType": "image/png"})
                 structured.update({"screenshot_width": 230, "screenshot_height": 408, "screenshot_mime_type": "image/png"})
@@ -415,6 +470,10 @@ def handle_request(message: dict) -> None:
         if name == "verify_state":
             arguments = params.get("arguments") or {}
             touch(VERIFY_MARKER, "verify_state")
+            log_action_verify(name, arguments)
+            if FAIL_VERIFY_WINDOW_ID is not None and arguments.get("window_id") == FAIL_VERIFY_WINDOW_ID:
+                result(request_id, {"content": [{"type": "text", "text": "fixture verification refused"}], "isError": True})
+                return
             session = arguments.get("session")
             if session in ENDED_SESSIONS:
                 result(
@@ -463,6 +522,12 @@ def handle_request(message: dict) -> None:
         }:
             arguments = params.get("arguments") or {}
             session = arguments.get("session")
+            if name in {"click", "press_key", "set_value"}:
+                log_action_verify(name, arguments)
+            if name == "click":
+                if FAIL_ACTION_WINDOW_ID is not None and arguments.get("window_id") == FAIL_ACTION_WINDOW_ID:
+                    result(request_id, {"content": [{"type": "text", "text": "fixture action ambiguous"}], "isError": True})
+                    return
             if name == "start_session" and FAIL_START_SESSION:
                 result(
                     request_id,
@@ -473,6 +538,29 @@ def handle_request(message: dict) -> None:
                 )
                 return
             if name == "end_session" and isinstance(session, str):
+                if CLEANUP_FIXTURE_DIR:
+                    root = Path(CLEANUP_FIXTURE_DIR)
+                    drop_target = root / "drop-close-target"
+                    if drop_target.exists() and drop_target.read_text(encoding="utf-8") == session:
+                        (root / "drop-close-entered").touch()
+                        deadline = time.monotonic() + 20
+                        while not (root / "drop-close-release").exists() and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                        if not (root / "drop-close-release").exists():
+                            result(request_id, {"content": [{"type": "text", "text": "fixture gate timeout"}], "isError": True})
+                            return
+                        with (root / "drop-close-ended").open("a", encoding="utf-8") as log:
+                            log.write("end\n")
+                    target = root / "retry-target"
+                    if target.exists() and target.read_text(encoding="utf-8") == session:
+                        first = root / "retry-first-failed"
+                        if not first.exists():
+                            first.touch()
+                            result(request_id, {"content": [{"type": "text", "text": "fixture end failure"}], "isError": True})
+                            return
+                        (root / "retry-ended").touch()
+                    with (root / "events").open("a", encoding="utf-8") as log:
+                        log.write("end-session\n")
                 ENDED_SESSIONS.add(session)
             elif name == "start_session" and isinstance(session, str):
                 ENDED_SESSIONS.discard(session)
@@ -483,6 +571,8 @@ def handle_request(message: dict) -> None:
             structured = None
             if name == "clipboard_write":
                 structured = {"types": ["public.utf8-plain-text"]}
+            elif name == "end_session":
+                structured = {"session": session, "active": False}
             payload = {
                 "content": [{"type": "text", "text": "ok"}],
                 "isError": False,
@@ -609,7 +699,8 @@ def handle_notification(message: dict) -> None:
 
 def main() -> None:
     global CALL_MARKER, CANCEL_MARKER, ARGS_MARKER, SLOW_LIST_APPS, SLOW_TYPE_TEXT
-    global FAIL_START_SESSION, VERIFY_MARKER
+    global FAIL_START_SESSION, FAIL_INSPECT_WINDOW_ID, VERIFY_MARKER
+    global ACTION_VERIFY_LOG, FAIL_VERIFY_WINDOW_ID, FAIL_ACTION_WINDOW_ID, DELTA_STATE_FILE, CLEANUP_FIXTURE_DIR
     args = parse_args()
     CALL_MARKER = args.call_marker
     CANCEL_MARKER = args.cancel_marker
@@ -617,7 +708,13 @@ def main() -> None:
     SLOW_LIST_APPS = args.slow_list_apps
     SLOW_TYPE_TEXT = args.slow_type_text
     FAIL_START_SESSION = args.fail_start_session
+    FAIL_INSPECT_WINDOW_ID = args.fail_inspect_window_id
     VERIFY_MARKER = args.verify_marker
+    ACTION_VERIFY_LOG = args.action_verify_log
+    FAIL_VERIFY_WINDOW_ID = args.fail_verify_window_id
+    FAIL_ACTION_WINDOW_ID = args.fail_action_window_id
+    DELTA_STATE_FILE = args.delta_state_file
+    CLEANUP_FIXTURE_DIR = args.cleanup_fixture_dir
 
     for line in sys.stdin:
         line = line.strip()

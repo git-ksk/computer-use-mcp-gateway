@@ -9,7 +9,7 @@
 //! Terminal/PTY #48 can add a new Agent-local surface without duplicating authority semantics.
 
 use crate::{
-    v2_m0::{DeviceCommand, DeviceResult, VerificationStatus},
+    v2_m0::{DeviceCommand, DeviceResult, UiVerificationContract},
     v2_m0_transport::{
         RemoteHandoffAdmissionDecision, RemoteHandoffAuthority, RemoteHandoffErrorCode,
         RemoteHandoffExactWindow, RemoteHandoffOperatorCommand, RemoteHandoffRequestKind,
@@ -421,6 +421,17 @@ impl HandoffCoordinator {
         session: Option<HandoffSessionFence>,
         expected_context_handle: Option<&str>,
     ) -> Result<AgentAuthorityRequest, HandoffOperatorControlError> {
+        Ok(self
+            .selected_window(admitted, session, expected_context_handle)?
+            .authority)
+    }
+
+    fn selected_window(
+        &self,
+        admitted: bool,
+        session: Option<HandoffSessionFence>,
+        expected_context_handle: Option<&str>,
+    ) -> Result<SelectedWindowAuthority, HandoffOperatorControlError> {
         let session = session.ok_or(HandoffOperatorControlError::SessionFenceMismatch)?;
         let selections = self
             .selections
@@ -444,7 +455,7 @@ impl HandoffCoordinator {
         {
             return Err(HandoffOperatorControlError::ContextHandleMismatch);
         }
-        Ok(selected.authority.clone())
+        Ok(selected.clone())
     }
 
     pub fn issue_operator_context_handle(
@@ -452,26 +463,9 @@ impl HandoffCoordinator {
         admitted: bool,
         session: Option<HandoffSessionFence>,
     ) -> Result<String, HandoffOperatorControlError> {
-        let session = session.ok_or(HandoffOperatorControlError::SessionFenceMismatch)?;
-        let selections = self
-            .selections
-            .lock()
-            .expect("handoff selection lock poisoned");
-        let selected = if admitted {
-            selections.last_admitted.as_ref()
-        } else {
-            selections.last_observed.as_ref()
-        }
-        .ok_or(HandoffOperatorControlError::NoFreshExactWindow)?;
-        if Instant::now() >= selected.expires_at {
-            return Err(HandoffOperatorControlError::NoFreshExactWindow);
-        }
-        if selected.authority.generation != session.generation
-            || selected.authority.capability_revision != session.capability_revision
-        {
-            return Err(HandoffOperatorControlError::SessionFenceMismatch);
-        }
-        Ok(selected.context_handle.clone())
+        Ok(self
+            .selected_window(admitted, session, None)?
+            .context_handle)
     }
 
     async fn remote_operator_control(
@@ -484,24 +478,12 @@ impl HandoffCoordinator {
             .remote_hub
             .as_ref()
             .ok_or(HandoffOperatorControlError::Unsupported)?;
-        let (command, authority) = match command {
+        let (command, selection_kind) = match command {
             HandoffOperatorCommand::Status => (RemoteHandoffOperatorCommand::Status, None),
-            HandoffOperatorCommand::Begin => (
-                RemoteHandoffOperatorCommand::Begin,
-                Some(remote_authority(&self.selected_authority_for_context(
-                    true,
-                    session,
-                    context_handle,
-                )?)),
-            ),
-            HandoffOperatorCommand::RecoverReissue => (
-                RemoteHandoffOperatorCommand::RecoverReissue,
-                Some(remote_authority(&self.selected_authority_for_context(
-                    false,
-                    session,
-                    context_handle,
-                )?)),
-            ),
+            HandoffOperatorCommand::Begin => (RemoteHandoffOperatorCommand::Begin, Some(true)),
+            HandoffOperatorCommand::RecoverReissue => {
+                (RemoteHandoffOperatorCommand::RecoverReissue, Some(false))
+            }
             HandoffOperatorCommand::RecoverRebind {
                 prior_context_id,
                 prior_generation,
@@ -516,21 +498,12 @@ impl HandoffCoordinator {
                         prior_generation,
                         prior_capability_revision,
                     },
-                    Some(remote_authority(&self.selected_authority_for_context(
-                        false,
-                        session,
-                        context_handle,
-                    )?)),
+                    Some(false),
                 )
             }
-            HandoffOperatorCommand::RebindLive => (
-                RemoteHandoffOperatorCommand::RebindLive,
-                Some(remote_authority(&self.selected_authority_for_context(
-                    false,
-                    session,
-                    context_handle,
-                )?)),
-            ),
+            HandoffOperatorCommand::RebindLive => {
+                (RemoteHandoffOperatorCommand::RebindLive, Some(false))
+            }
             HandoffOperatorCommand::AbandonExpiredRecovery { expected_epoch } => (
                 RemoteHandoffOperatorCommand::AbandonExpiredRecovery { expected_epoch },
                 None,
@@ -542,8 +515,46 @@ impl HandoffCoordinator {
                 (RemoteHandoffOperatorCommand::CancelBeforeHuman, None)
             }
         };
+        let selection = selection_kind
+            .map(|admitted| self.selected_window(admitted, session, context_handle))
+            .transpose()?;
+        let authority = selection
+            .as_ref()
+            .map(|selected| remote_authority(&selected.authority));
+        let expected_session = selection.as_ref().map(|selected| {
+            (
+                selected.authority.generation,
+                selected.authority.capability_revision,
+            )
+        });
         let response = hub
-            .handoff_request(RemoteHandoffRequestKind::Operator { command, authority })
+            .handoff_request_guarded(
+                RemoteHandoffRequestKind::Operator { command, authority },
+                expected_session,
+                || {
+                    let Some((admitted, original)) = selection_kind.zip(selection.as_ref()) else {
+                        return Ok(None);
+                    };
+                    let guard = self
+                        .selections
+                        .lock()
+                        .expect("handoff selection lock poisoned");
+                    let current = if admitted {
+                        guard.last_admitted.as_ref()
+                    } else {
+                        guard.last_observed.as_ref()
+                    };
+                    if !current.is_some_and(|current| {
+                        current.context_handle == original.context_handle
+                            && current.authority == original.authority
+                            && Instant::now() < current.expires_at
+                    }) {
+                        return Err(HubCommandError::Rejected);
+                    }
+                    // The guard stays held until the Hub inserts the exact request.
+                    Ok(Some(guard))
+                },
+            )
             .await
             .map_err(|error| match error {
                 HubCommandError::AgentOffline
@@ -552,6 +563,9 @@ impl HandoffCoordinator {
                     HandoffOperatorControlError::Runtime(HandoffControlError::Unavailable)
                 }
                 HubCommandError::Busy => HandoffOperatorControlError::AgentNotIdle,
+                HubCommandError::Rejected if selection.is_some() => {
+                    HandoffOperatorControlError::NoFreshExactWindow
+                }
                 HubCommandError::DeviceIndeterminate { .. } => {
                     HandoffOperatorControlError::DeviceQuarantined
                 }
@@ -759,6 +773,7 @@ impl HandoffCoordinator {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn admit_agent_with_context_valid_for(
         &self,
         principal: &AuthenticatedClientPrincipal,
@@ -768,8 +783,34 @@ impl HandoffCoordinator {
         command: &DeviceCommand,
         context_valid_for: Option<Duration>,
     ) -> Result<Option<HandoffAdmission>, HandoffCoordinatorError> {
-        if !is_phase1_protected_command(command) {
+        let Some(binding) = self.prepare_admission(
+            principal,
+            device_id,
+            generation,
+            capability_revision,
+            command,
+            context_valid_for,
+        ) else {
             return Ok(None);
+        };
+        let admission = self.resolve_admission(binding).await?;
+        self.publish_admitted_selection(&admission, context_valid_for);
+        Ok(Some(admission))
+    }
+
+    // Production callers publish observed and admitted selections under the
+    // existing interaction registry guard, on either side of remote I/O.
+    pub(crate) fn prepare_admission(
+        &self,
+        principal: &AuthenticatedClientPrincipal,
+        device_id: &str,
+        generation: u64,
+        capability_revision: u64,
+        command: &DeviceCommand,
+        context_valid_for: Option<Duration>,
+    ) -> Option<HandoffAgentBinding> {
+        if !is_phase1_protected_command(command) {
+            return None;
         }
 
         let exact_window = exact_window_binding(command);
@@ -781,18 +822,21 @@ impl HandoffCoordinator {
             surface: exact_window.map(HandoffSurfaceBinding::OsWindow),
             verification_candidate: is_exact_verification_candidate(command),
         };
-        let request = binding.legacy_request();
-        self.remember_observed_window(&request, context_valid_for);
-        let decision = self.backend.admit_agent(request.clone()).await?;
+        self.remember_observed_window(&binding.legacy_request(), context_valid_for);
+        Some(binding)
+    }
+
+    pub(crate) async fn resolve_admission(
+        &self,
+        binding: HandoffAgentBinding,
+    ) -> Result<HandoffAdmission, HandoffCoordinatorError> {
+        let decision = self.backend.admit_agent(binding.legacy_request()).await?;
         match decision {
-            AgentAuthorityDecision::Allow => {
-                self.remember_admitted_window(&request, context_valid_for);
-                Ok(Some(HandoffAdmission {
-                    binding,
-                    verification: None,
-                    verification_local_to_agent: self.remote_hub.is_some(),
-                }))
-            }
+            AgentAuthorityDecision::Allow => Ok(HandoffAdmission {
+                binding,
+                verification: None,
+                verification_local_to_agent: self.remote_hub.is_some(),
+            }),
             AgentAuthorityDecision::Deny => Err(HandoffCoordinatorError::AuthoritySuspended),
             AgentAuthorityDecision::Verification(token) => {
                 if !binding.verification_candidate
@@ -800,12 +844,22 @@ impl HandoffCoordinator {
                 {
                     return Err(HandoffCoordinatorError::InvalidSemanticDecision);
                 }
-                Ok(Some(HandoffAdmission {
+                Ok(HandoffAdmission {
                     binding,
                     verification: Some(token),
                     verification_local_to_agent: self.remote_hub.is_some(),
-                }))
+                })
             }
+        }
+    }
+
+    pub(crate) fn publish_admitted_selection(
+        &self,
+        admission: &HandoffAdmission,
+        context_valid_for: Option<Duration>,
+    ) {
+        if admission.verification.is_none() {
+            self.remember_admitted_window(&admission.binding.legacy_request(), context_valid_for);
         }
     }
 
@@ -815,17 +869,12 @@ impl HandoffCoordinator {
         &self,
         admission: HandoffAdmission,
         result: &DeviceResult,
+        contract: Option<UiVerificationContract>,
     ) -> Result<(), HandoffCoordinatorError> {
         let Some(token) = admission.verification else {
             return Ok(());
         };
-        let satisfied = matches!(
-            result,
-            DeviceResult::UiStateVerification {
-                status: VerificationStatus::Satisfied,
-                ..
-            }
-        );
+        let satisfied = contract.is_some_and(|contract| contract.satisfied(result));
         self.backend
             .report_verification(VerificationReport {
                 authority: admission.binding.legacy_request(),
@@ -929,7 +978,7 @@ mod tests {
             context_id: "ctx_0123456789abcdef0123456789abcdef".into(),
             process_id: 12,
             window_id: 34,
-            predicates: Vec::new(),
+            predicates: vec![crate::v2_m0::UiPredicate::WindowExists { exists: true }],
             timeout_ms: 500,
             stable_samples: 2,
             include_screenshot: false,
@@ -1223,19 +1272,46 @@ mod tests {
             .unwrap()
             .unwrap();
         let result = DeviceResult::UiStateVerification {
-            status: VerificationStatus::Satisfied,
+            status: crate::v2_m0::VerificationStatus::Satisfied,
             stable: true,
             samples: 2,
-            predicates: Vec::new(),
+            predicates: vec![crate::v2_m0::UiPredicateResult {
+                status: crate::v2_m0::VerificationStatus::Satisfied,
+                unknown_reason: None,
+            }],
             screenshot: None,
         };
         coordinator
-            .report_verification(admission, &result)
+            .report_verification(
+                admission,
+                &result,
+                verification_command().ui_verification_contract(),
+            )
+            .await
+            .unwrap();
+        // An aggregate satisfied result with insufficient sampling must not
+        // clear Human authority, even if supplied by an older Agent.
+        let admission = coordinator
+            .admit_agent(&principal(), "device-1", 7, 9, &verification_command())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut insufficient = result;
+        if let DeviceResult::UiStateVerification { samples, .. } = &mut insufficient {
+            *samples = 1;
+        }
+        coordinator
+            .report_verification(
+                admission,
+                &insufficient,
+                verification_command().ui_verification_contract(),
+            )
             .await
             .unwrap();
         let reports = backend.reports.lock().unwrap();
-        assert_eq!(reports.len(), 1);
+        assert_eq!(reports.len(), 2);
         assert!(reports[0].satisfied);
+        assert!(!reports[1].satisfied);
         assert_eq!(reports[0].token.epoch, 2);
         assert_eq!(
             reports[0]

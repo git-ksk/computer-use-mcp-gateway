@@ -73,7 +73,7 @@ use std::fmt;
 use std::pin::Pin;
 use std::sync::{
     Arc, OnceLock,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, Semaphore, mpsc, oneshot, watch};
@@ -82,6 +82,7 @@ use tonic::{Request, Response, Status, Streaming};
 use tracing::Instrument as _;
 
 const SESSION_QUEUE_DEPTH: usize = 16;
+const MAX_BACKEND_SESSION_END_WAITERS: usize = 128;
 const DEFAULT_GRANT_TTL_MS: u64 = 30_000;
 // Same-generation terminal receipts remain durable for retry/audit semantics, but
 // an indefinitely long Agent session would otherwise grow the Hub checkpoint up
@@ -198,6 +199,8 @@ struct HubInner {
     _state_lock: Option<StateDirectoryLock>,
     persistent: Mutex<PersistentHubState>,
     live: Mutex<Option<LiveSession>>,
+    // Process-local observation fence, serialized with inbox insertion.
+    observation_epoch: AtomicU64,
     draining: AtomicBool,
     writer_fenced: AtomicBool,
     semantic_constraint_snapshot: OnceLock<SemanticConstraintSnapshotIdentity>,
@@ -339,8 +342,16 @@ pub struct HubPlaywrightTestOutputResult {
     pub receipt: ExecutionReceipt,
 }
 
+/// Session and observation identities checked in the same inbox transaction.
+pub(crate) struct GuardedCommandFence {
+    pub session: Option<(u64, u64)>,
+    pub observation_epoch: u64,
+    pub handoff: Option<RemoteHandoffAuthority>,
+}
+
 pub struct HubPendingCommand {
     pub operation_id: String,
+    pub(crate) observation_epoch: u64,
     reply: oneshot::Receiver<Result<HubCommandResult, HubCommandError>>,
 }
 
@@ -424,8 +435,26 @@ enum HubRequest {
     },
     EndBackendSession {
         context_id: String,
-        reply: oneshot::Sender<Result<bool, HubCommandError>>,
+        reply: watch::Sender<Option<Result<bool, HubCommandError>>>,
     },
+}
+
+pub(crate) type BackendCleanupReceiver = watch::Receiver<Option<Result<bool, HubCommandError>>>;
+
+struct BackendSessionEndWaiter {
+    reply: watch::Sender<Option<Result<bool, HubCommandError>>>,
+    sent: bool,
+}
+
+/// An accepted contextual operation may still be in the durable Hub
+/// queue, even when no provider operation is currently running.
+fn backend_session_end_ready(
+    context_id: &str,
+    pending: &HashMap<String, PendingOperation>,
+) -> bool {
+    !pending
+        .values()
+        .any(|operation| operation.command.interaction_context_id() == Some(context_id))
 }
 
 struct PendingOperation {
@@ -688,6 +717,7 @@ impl SingleDeviceHub {
                 committed_execution,
             }),
             live: Mutex::new(None),
+            observation_epoch: AtomicU64::new(0),
             draining: AtomicBool::new(false),
             writer_fenced: AtomicBool::new(false),
             semantic_constraint_snapshot: OnceLock::new(),
@@ -995,10 +1025,8 @@ impl SingleDeviceHub {
             String,
             oneshot::Sender<Result<CancellationDisposition, HubCommandError>>,
         > = HashMap::new();
-        let mut backend_session_end_waiters: HashMap<
-            String,
-            oneshot::Sender<Result<bool, HubCommandError>>,
-        > = HashMap::new();
+        let mut backend_session_end_waiters: HashMap<String, BackendSessionEndWaiter> =
+            HashMap::new();
         let mut handoff_waiters: HashMap<
             String,
             oneshot::Sender<Result<RemoteHandoffResponseKind, HubCommandError>>,
@@ -1015,8 +1043,57 @@ impl SingleDeviceHub {
         tokio::pin!(session_hard_deadline);
         let mut session_reauth_requested = false;
         let mut generation_rollover_requested = false;
+        // The durable execution controller still owns the semantic queue.
+        // A promoted operation may wait here, not yet dispatched, while one
+        // lifecycle control occupies the same Agent execution lane.
+        let mut next_dispatch: Option<OperationRef> = None;
+        let mut prefer_semantic = false;
 
         loop {
+            let cleanup_in_flight = backend_session_end_waiters
+                .values()
+                .any(|waiter| waiter.sent);
+            let semantic_in_flight = pending
+                .values()
+                .any(|operation| operation.envelope.is_some());
+            if !cleanup_in_flight && !semantic_in_flight {
+                // Wait for every already-admitted operation on the retired
+                // context. Alternate eligible cleanup and semantic dispatch
+                // when both exist, so neither side monopolizes the lane.
+                let ready = if prefer_semantic && next_dispatch.is_some() {
+                    None
+                } else {
+                    backend_session_end_waiters.iter_mut().find(|(id, waiter)| {
+                        !waiter.sent && backend_session_end_ready(id, &pending)
+                    })
+                };
+                if let Some((context_id, waiter)) = ready {
+                    let remote = self.inner.material.hub_identity.backend_session_end(
+                        &hello,
+                        &challenge,
+                        self.inner.device_id.clone(),
+                        generation,
+                        context_id.clone(),
+                    )?;
+                    send_hub(&outbound, HubToAgent::BackendSessionEnd(remote)).await?;
+                    waiter.sent = true;
+                    prefer_semantic = true;
+                } else if let Some(operation) = next_dispatch.take() {
+                    self.dispatch_next(
+                        CompletionDecision::StartNext(operation),
+                        &outbound,
+                        &hello,
+                        &challenge,
+                        generation,
+                        capability_revision,
+                        session_clock,
+                        &mut pending,
+                        &mut queue_order,
+                    )
+                    .await?;
+                    prefer_semantic = false;
+                }
+            }
             if !generation_rollover_requested
                 && self.inner.last_checkpoint_bytes.load(Ordering::Acquire)
                     >= self.inner.config.checkpoint_generation_rollover_bytes
@@ -1048,7 +1125,10 @@ impl SingleDeviceHub {
                 );
                 return Ok(());
             }
-            if generation_rollover_requested && pending.is_empty() {
+            if generation_rollover_requested
+                && pending.is_empty()
+                && backend_session_end_waiters.is_empty()
+            {
                 tracing::info!(
                     event = "v2_checkpoint_generation_rollover",
                     device_id = %self.inner.device_id,
@@ -1236,28 +1316,7 @@ impl SingleDeviceHub {
                             });
                             match decision {
                                 AdmissionDecision::StartNow(operation) => {
-                                    if let DispatchOutcome::Rejected(next) = self.dispatch_operation(
-                                        &outbound,
-                                        &hello,
-                                        &challenge,
-                                        generation,
-                                        capability_revision,
-                                        session_clock,
-                                        &operation.operation_id,
-                                        &mut pending,
-                                    ).await? {
-                                        self.dispatch_next(
-                                            next,
-                                            &outbound,
-                                            &hello,
-                                            &challenge,
-                                            generation,
-                                            capability_revision,
-                                            session_clock,
-                                            &mut pending,
-                                            &mut queue_order,
-                                        ).await?;
-                                    }
+                                    next_dispatch = Some(operation);
                                 }
                                 AdmissionDecision::Queued { .. } => queue_order.push_back(operation_id),
                             }
@@ -1320,17 +1379,12 @@ impl SingleDeviceHub {
                                     }
                                     queue_order.retain(|queued| queued != &operation_id);
                                     let _ = reply.send(Ok(CancellationDisposition::CancelledBeforeExecution));
-                                    self.dispatch_next(
-                                        next,
-                                        &outbound,
-                                        &hello,
-                                        &challenge,
-                                        generation,
-                                        capability_revision,
-                                        session_clock,
-                                        &mut pending,
-                                        &mut queue_order,
-                                    ).await?;
+                                    if next_dispatch.as_ref().is_some_and(|op| op.operation_id == operation_id) {
+                                        next_dispatch = None;
+                                    }
+                                    if let CompletionDecision::StartNext(operation) = next {
+                                        next_dispatch = Some(operation);
+                                    }
                                 }
                                 CancellationDecision::SendCancellation(operation) => {
                                     tracing::info!(
@@ -1358,18 +1412,16 @@ impl SingleDeviceHub {
                         }
                         HubRequest::EndBackendSession { context_id, reply } => {
                             if backend_session_end_waiters.contains_key(&context_id) {
-                                let _ = reply.send(Err(HubCommandError::Rejected));
+                                let _ = reply.send(Some(Err(HubCommandError::Rejected)));
                                 continue;
                             }
-                            let remote = self.inner.material.hub_identity.backend_session_end(
-                                &hello,
-                                &challenge,
-                                self.inner.device_id.clone(),
-                                generation,
-                                context_id.clone(),
-                            )?;
-                            backend_session_end_waiters.insert(context_id, reply);
-                            send_hub(&outbound, HubToAgent::BackendSessionEnd(remote)).await?;
+                            // Bound outstanding lifecycle controls as well as
+                            // semantic operations. No new execution lane.
+                            if backend_session_end_waiters.len() >= MAX_BACKEND_SESSION_END_WAITERS {
+                                let _ = reply.send(Some(Err(HubCommandError::Busy)));
+                                continue;
+                            }
+                            backend_session_end_waiters.insert(context_id, BackendSessionEndWaiter { reply, sent: false });
                         }
                     }
                 }
@@ -1406,7 +1458,7 @@ impl SingleDeviceHub {
                             .await?;
                         }
                         AgentToHub::Result(result) => {
-                            self.handle_result(
+                            if let CompletionDecision::StartNext(operation) = self.handle_result(
                                 result,
                                 &outbound,
                                 &hello,
@@ -1416,7 +1468,9 @@ impl SingleDeviceHub {
                                 session_clock,
                                 &mut pending,
                                 &mut queue_order,
-                            ).await?;
+                            ).await? {
+                                next_dispatch = Some(operation);
+                            }
                         }
                         AgentToHub::ReconciliationReport(report) => {
                             self.handle_reconciliation_report(
@@ -1440,13 +1494,13 @@ impl SingleDeviceHub {
                             if ack.device_generation != generation {
                                 return Err(HubServiceError::StaleSession);
                             }
-                            let Some(reply) = backend_session_end_waiters.remove(&ack.context_id) else {
+                            let Some(waiter) = backend_session_end_waiters.remove(&ack.context_id).filter(|waiter| waiter.sent) else {
                                 return Err(HubServiceError::UnexpectedMessage {
                                     expected: "backend_session_end_ack",
                                     got: "unmatched_backend_session_end_ack",
                                 });
                             };
-                            let _ = reply.send(Ok(ack.ended));
+                            let _ = waiter.reply.send(Some(Ok(ack.ended)));
                         }
                         AgentToHub::RecoveryAuthorization(authorization) => {
                             let disposition = self
@@ -1541,6 +1595,9 @@ impl SingleDeviceHub {
         operation_id: &str,
         pending: &mut HashMap<String, PendingOperation>,
     ) -> Result<DispatchOutcome, HubServiceError> {
+        let _latency = crate::v2_observability::StageTimer::start(
+            crate::v2_observability::LatencyStage::HubDispatch,
+        );
         let (owner, device_command, expected_semantic_constraint_snapshot, handoff) = {
             let operation = pending
                 .get(operation_id)
@@ -1566,20 +1623,24 @@ impl SingleDeviceHub {
             operation_id: operation_id.to_owned(),
             command: device_command,
         };
-        let grant = match self
-            .inner
-            .material
-            .grant_signer
-            .issue_for_device_capability(
-                &self.inner.device_id,
-                command.command.capability(),
-                session_clock
-                    .now_ms()
-                    .saturating_sub(GRANT_ISSUED_AT_SAFETY_MS),
-                DEFAULT_GRANT_TTL_MS,
-            )
-            .await
-        {
+        let grant_result = {
+            let _latency = crate::v2_observability::StageTimer::start(
+                crate::v2_observability::LatencyStage::HubGrantSigning,
+            );
+            self.inner
+                .material
+                .grant_signer
+                .issue_for_device_capability(
+                    &self.inner.device_id,
+                    command.command.capability(),
+                    session_clock
+                        .now_ms()
+                        .saturating_sub(GRANT_ISSUED_AT_SAFETY_MS),
+                    DEFAULT_GRANT_TTL_MS,
+                )
+                .await
+        };
+        let grant = match grant_result {
             Ok(grant) => grant,
             Err(error) => {
                 return self
@@ -1982,7 +2043,7 @@ impl SingleDeviceHub {
         session_clock: &TrustedSessionClock,
         pending: &mut HashMap<String, PendingOperation>,
         queue_order: &mut VecDeque<String>,
-    ) -> Result<(), HubServiceError> {
+    ) -> Result<CompletionDecision, HubServiceError> {
         {
             let persistent = self.inner.persistent.lock().await;
             verify_remote_result(&persistent.registry, hello, challenge, &result)?;
@@ -2061,19 +2122,7 @@ impl SingleDeviceHub {
                         crate::v2_m0::DeviceErrorCode::BackendOutcomeIndeterminate,
                     )));
                 }
-                return self
-                    .dispatch_next(
-                        next,
-                        outbound,
-                        hello,
-                        challenge,
-                        generation,
-                        capability_revision,
-                        session_clock,
-                        pending,
-                        queue_order,
-                    )
-                    .await;
+                return Ok(next);
             }
             let cancelled_queued = {
                 let mut persistent = self.inner.persistent.lock().await;
@@ -2136,7 +2185,7 @@ impl SingleDeviceHub {
             );
             self.maybe_send_recovery_challenge(outbound, generation, session_clock)
                 .await?;
-            return Ok(());
+            return Ok(CompletionDecision::Idle);
         }
 
         let (terminal_state, evidence) = terminal_evidence_for_device_result(&device_result)
@@ -2197,18 +2246,7 @@ impl SingleDeviceHub {
             };
             let _ = operation.reply.send(response);
         }
-        self.dispatch_next(
-            next,
-            outbound,
-            hello,
-            challenge,
-            generation,
-            capability_revision,
-            session_clock,
-            pending,
-            queue_order,
-        )
-        .await
+        Ok(next)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3163,6 +3201,17 @@ impl HubHandle {
             .map(|session| (session.generation, session.capabilities))
     }
 
+    /// Maintenance only: skip a busy durable registry rather than delay a
+    /// foreground request while holding the northbound interaction guard.
+    pub(crate) fn try_current_session_binding(&self) -> Option<(u64, CapabilityAdvertisement)> {
+        let persistent = self.inner.persistent.try_lock().ok()?;
+        persistent
+            .registry
+            .current_session(&self.inner.device_id)
+            .ok()
+            .map(|session| (session.generation, session.capabilities))
+    }
+
     pub async fn start_command(
         &self,
         command: DeviceCommand,
@@ -3880,6 +3929,7 @@ impl HubHandle {
             command,
             metadata,
             CommandSessionFence::None,
+            None,
         )
         .await
     }
@@ -3903,6 +3953,7 @@ impl HubHandle {
                 generation: expected_session.0,
                 capability_revision: expected_session.1,
             },
+            None,
         )
         .await
     }
@@ -3921,13 +3972,77 @@ impl HubHandle {
             command,
             metadata,
             CommandSessionFence::Handoff(handoff),
+            None,
         )
         .await
+    }
+
+    /// Insert into the ordinary inbox without waiting for queue capacity
+    /// while the northbound lifecycle guard is held.
+    pub(crate) async fn try_start_guarded_command(
+        &self,
+        owner: OperationOwner,
+        operation_id: String,
+        command: DeviceCommand,
+        metadata: OperationAdmissionMetadata,
+        guard: GuardedCommandFence,
+    ) -> Result<HubPendingCommand, HubCommandError> {
+        let fence = match (guard.handoff, guard.session) {
+            (Some(authority), expected)
+                if expected.is_none_or(|session| {
+                    (authority.generation, authority.capability_revision) == session
+                }) =>
+            {
+                CommandSessionFence::Handoff(authority)
+            }
+            (Some(_), _) => return Err(HubCommandError::SessionSuperseded),
+            (None, Some((generation, capability_revision))) => CommandSessionFence::Session {
+                generation,
+                capability_revision,
+            },
+            (None, None) => CommandSessionFence::None,
+        };
+        self.start_command_as_with_id_and_metadata_inner(
+            owner,
+            operation_id,
+            command,
+            metadata,
+            fence,
+            Some(guard.observation_epoch),
+        )
+        .await
+    }
+
+    pub(crate) fn observation_epoch(&self) -> u64 {
+        self.inner.observation_epoch.load(Ordering::Acquire)
+    }
+
+    // Call only while holding the live-session mutex and an inbox permit.
+    // Refuse rather than wrap if the process-local counter is exhausted.
+    fn advance_observation_epoch(&self, retire: bool) -> Result<u64, HubCommandError> {
+        let epoch = self.observation_epoch();
+        if !retire {
+            return Ok(epoch);
+        }
+        let next = epoch.checked_add(1).ok_or(HubCommandError::Rejected)?;
+        self.inner.observation_epoch.store(next, Ordering::Release);
+        Ok(next)
     }
 
     pub(crate) async fn handoff_request(
         &self,
         request: RemoteHandoffRequestKind,
+    ) -> Result<RemoteHandoffResponseKind, HubCommandError> {
+        self.handoff_request_guarded(request, None, || Ok(())).await
+    }
+
+    /// The caller may acquire a synchronous selection guard after all async
+    /// preflight/queue waits. Keep it through inbox insertion, not across I/O.
+    pub(crate) async fn handoff_request_guarded<G>(
+        &self,
+        request: RemoteHandoffRequestKind,
+        expected_session: Option<(u64, u64)>,
+        guard: impl FnOnce() -> Result<G, HubCommandError>,
     ) -> Result<RemoteHandoffResponseKind, HubCommandError> {
         if self.inner.writer_fenced.load(Ordering::Acquire) {
             return Err(HubCommandError::Busy);
@@ -3959,19 +4074,38 @@ impl HubHandle {
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         let request_id = random_handoff_request_id();
+        let retire = request.requires_agent_idle();
         let tx = {
             let live = self.inner.live.lock().await;
             live.as_ref()
                 .map(|session| session.command_tx.clone())
                 .ok_or(HubCommandError::AgentOffline)?
         };
-        tx.send(HubRequest::Handoff {
-            request_id,
-            request,
-            reply: reply_tx,
-        })
-        .await
-        .map_err(|_| HubCommandError::AgentOffline)?;
+        let permit = tx
+            .reserve()
+            .await
+            .map_err(|_| HubCommandError::AgentOffline)?;
+        {
+            let live = self.inner.live.lock().await;
+            let session = live.as_ref().ok_or(HubCommandError::AgentOffline)?;
+            if !session.command_tx.same_channel(&tx)
+                || expected_session.is_some_and(|(generation, revision)| {
+                    session.generation != generation || session.capability_revision != revision
+                })
+            {
+                return Err(HubCommandError::SessionSuperseded);
+            }
+            if self.inner.writer_fenced.load(Ordering::Acquire) {
+                return Err(HubCommandError::Busy);
+            }
+            let _selection_guard = guard()?;
+            self.advance_observation_epoch(retire)?;
+            permit.send(HubRequest::Handoff {
+                request_id,
+                request,
+                reply: reply_tx,
+            });
+        }
         reply_rx.await.map_err(|_| HubCommandError::SessionClosed)?
     }
 
@@ -3982,6 +4116,7 @@ impl HubHandle {
         command: DeviceCommand,
         metadata: OperationAdmissionMetadata,
         session_fence: CommandSessionFence,
+        expected_observation_epoch: Option<u64>,
     ) -> Result<HubPendingCommand, HubCommandError> {
         if self.inner.draining.load(Ordering::Acquire)
             || self.inner.writer_fenced.load(Ordering::Acquire)
@@ -3992,32 +4127,79 @@ impl HubHandle {
             return Err(HubCommandError::Rejected);
         }
         let (reply_tx, reply_rx) = oneshot::channel();
+        let expected_session = session_fence.expected_session();
+        let try_only = expected_observation_epoch.is_some();
+        let retire = command.retires_device_ui_observations();
+        let request = HubRequest::Execute {
+            operation_id: operation_id.clone(),
+            owner,
+            command: Box::new(command),
+            metadata: Box::new(metadata),
+            handoff: session_fence.handoff(),
+            reply: reply_tx,
+        };
         let tx = {
+            let live = if try_only {
+                self.inner
+                    .live
+                    .try_lock()
+                    .map_err(|_| HubCommandError::Busy)?
+            } else {
+                self.inner.live.lock().await
+            };
+            let session = live.as_ref().ok_or(HubCommandError::AgentOffline)?;
+            if expected_session.is_some_and(|(generation, revision)| {
+                session.generation != generation || session.capability_revision != revision
+            }) {
+                return Err(HubCommandError::SessionSuperseded);
+            }
+            if try_only {
+                if expected_observation_epoch.is_some_and(|epoch| epoch != self.observation_epoch())
+                {
+                    return Err(HubCommandError::Busy);
+                }
+                // Reserve before advancing the fence, so a full inbox
+                // cannot retire refs. The guard covers only local work.
+                let permit = session
+                    .command_tx
+                    .try_reserve()
+                    .map_err(|error| match error {
+                        mpsc::error::TrySendError::Full(_) => HubCommandError::Busy,
+                        mpsc::error::TrySendError::Closed(_) => HubCommandError::AgentOffline,
+                    })?;
+                let observation_epoch = self.advance_observation_epoch(retire)?;
+                permit.send(request);
+                return Ok(HubPendingCommand {
+                    operation_id,
+                    observation_epoch,
+                    reply: reply_rx,
+                });
+            }
+            session.command_tx.clone()
+        };
+        // Ordinary producers wait for capacity outside the lock, then
+        // join the same insertion/observation fence as guarded commands.
+        let permit = tx
+            .reserve()
+            .await
+            .map_err(|_| HubCommandError::AgentOffline)?;
+        let observation_epoch = {
             let live = self.inner.live.lock().await;
             let session = live.as_ref().ok_or(HubCommandError::AgentOffline)?;
-            if session_fence
-                .expected_session()
-                .is_some_and(|(generation, revision)| {
+            if !session.command_tx.same_channel(&tx)
+                || expected_session.is_some_and(|(generation, revision)| {
                     session.generation != generation || session.capability_revision != revision
                 })
             {
                 return Err(HubCommandError::SessionSuperseded);
             }
-            session.command_tx.clone()
+            let epoch = self.advance_observation_epoch(retire)?;
+            permit.send(request);
+            epoch
         };
-        let handoff = session_fence.handoff();
-        tx.send(HubRequest::Execute {
-            operation_id: operation_id.clone(),
-            owner,
-            command: Box::new(command),
-            metadata: Box::new(metadata),
-            handoff,
-            reply: reply_tx,
-        })
-        .await
-        .map_err(|_| HubCommandError::AgentOffline)?;
         Ok(HubPendingCommand {
             operation_id,
+            observation_epoch,
             reply: reply_rx,
         })
     }
@@ -4236,24 +4418,31 @@ impl HubHandle {
     /// End backend-owned interaction state without creating a semantic device
     /// operation, grant, replay identity, or quarantine transition. Callers must
     /// validate CUMG context ownership before invoking this lifecycle control.
-    pub(crate) async fn end_backend_interaction_session(
+    /// Nonblocking lifecycle admission. A receiver is returned only after
+    /// insertion, and can be retained independently of the HTTP caller.
+    pub(crate) fn try_end_backend_interaction_session(
         &self,
         context_id: String,
-    ) -> Result<bool, HubCommandError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let tx = {
-            let live = self.inner.live.lock().await;
-            live.as_ref()
-                .map(|session| session.command_tx.clone())
-                .ok_or(HubCommandError::AgentOffline)?
-        };
-        tx.send(HubRequest::EndBackendSession {
-            context_id,
-            reply: reply_tx,
-        })
-        .await
-        .map_err(|_| HubCommandError::AgentOffline)?;
-        reply_rx.await.map_err(|_| HubCommandError::SessionClosed)?
+        after_generation: Option<u64>,
+    ) -> Result<(u64, BackendCleanupReceiver), HubCommandError> {
+        let (reply, receiver) = watch::channel(None);
+        let live = self
+            .inner
+            .live
+            .try_lock()
+            .map_err(|_| HubCommandError::Busy)?;
+        let session = live.as_ref().ok_or(HubCommandError::AgentOffline)?;
+        if after_generation.is_some_and(|prior| session.generation <= prior) {
+            return Err(HubCommandError::SessionSuperseded);
+        }
+        session
+            .command_tx
+            .try_send(HubRequest::EndBackendSession { context_id, reply })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => HubCommandError::Busy,
+                mpsc::error::TrySendError::Closed(_) => HubCommandError::AgentOffline,
+            })?;
+        Ok((session.generation, receiver))
     }
 
     pub async fn cancel(
@@ -4526,6 +4715,9 @@ fn persist_locked_sync(
     inner: &HubInner,
     persistent: &mut PersistentHubState,
 ) -> Result<(), HubServiceError> {
+    let _latency = crate::v2_observability::StageTimer::start(
+        crate::v2_observability::LatencyStage::HubPersistence,
+    );
     let state = HubPersistentState::capture(&persistent.registry, &persistent.execution);
     match commit_hub_state_sync(inner, persistent.writer, &state) {
         Ok(committed) => {
@@ -4546,6 +4738,9 @@ async fn persist_locked(
     inner: &HubInner,
     persistent: &mut PersistentHubState,
 ) -> Result<(), HubServiceError> {
+    let _latency = crate::v2_observability::StageTimer::start(
+        crate::v2_observability::LatencyStage::HubPersistence,
+    );
     let state = HubPersistentState::capture(&persistent.registry, &persistent.execution);
     match commit_hub_state(inner, persistent.writer, &state).await {
         Ok(committed) => {
@@ -4569,6 +4764,9 @@ async fn persist_execution_candidate_locked(
     persistent: &mut PersistentHubState,
     candidate: AuthoritativeOperationController,
 ) -> Result<(), HubServiceError> {
+    let _latency = crate::v2_observability::StageTimer::start(
+        crate::v2_observability::LatencyStage::HubPersistence,
+    );
     let state = HubPersistentState::capture(&persistent.registry, &candidate);
     let committed = commit_hub_state(inner, persistent.writer, &state).await?;
     // Candidate state is promoted to live authority only after the provider's read-after-commit
@@ -4606,6 +4804,9 @@ async fn send_command_hub(
     sender: &mpsc::Sender<Result<HubFrame, Status>>,
     message: HubToAgent,
 ) -> Result<(), HubCommandSendError> {
+    let _latency = crate::v2_observability::StageTimer::start(
+        crate::v2_observability::LatencyStage::HubEncodeEnqueue,
+    );
     let frame = encode_hub_frame(&message).map_err(HubCommandSendError::EncodeBeforeEnqueue)?;
     sender
         .send(Ok(frame))
@@ -4999,6 +5200,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(base.state_dir);
     }
 
+    #[test]
+    fn backend_cleanup_waits_for_every_pending_contextual_command() {
+        use crate::v2_browser_runtime::BrowserBackendCommand;
+        let context = "ctx_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let other = "ctx_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let entry = |command| PendingOperation {
+            owner: OperationOwner::local_hub(),
+            command,
+            expected_semantic_constraint_snapshot: None,
+            handoff: None,
+            envelope: None,
+            reply: oneshot::channel().0,
+        };
+        let mut pending = HashMap::from([
+            (
+                "native".to_owned(),
+                entry(DeviceCommand::InspectWindowContextual {
+                    context_id: context.into(),
+                    process_id: 1,
+                    window_id: 2,
+                    query: None,
+                    max_elements: 2,
+                    max_depth: 2,
+                    include_screenshot: false,
+                }),
+            ),
+            (
+                "browser".to_owned(),
+                entry(DeviceCommand::Browser {
+                    command: BrowserBackendCommand::Bind {
+                        context_id: context.into(),
+                        process_id: 1,
+                        window_id: 2,
+                    },
+                }),
+            ),
+            (
+                "stage".to_owned(),
+                entry(DeviceCommand::StageBrowserUploadFile {
+                    context_id: context.into(),
+                    file_name: "fixture.txt".into(),
+                    data_base64: crate::v2_m0::BrowserUploadPayload::after_contract_validation(
+                        "YQ==".into(),
+                    ),
+                    expected_bytes: 1,
+                }),
+            ),
+            ("unrelated".to_owned(), entry(DeviceCommand::ScreenGeometry)),
+        ]);
+        assert!(backend_session_end_ready(other, &pending));
+        assert!(!backend_session_end_ready(context, &pending));
+        for id in ["native", "browser"] {
+            pending.remove(id);
+            assert!(!backend_session_end_ready(context, &pending));
+        }
+        pending.remove("stage");
+        assert!(backend_session_end_ready(context, &pending));
+        assert_eq!(pending.len(), 1);
+    }
+
     #[tokio::test]
     async fn second_backend_session_fence_rejects_stale_generation_or_revision_without_dispatch() {
         let state_dir = test_state_dir("second-backend-session-fence");
@@ -5077,6 +5338,296 @@ mod tests {
             ));
         }
 
+        let submit = |expected_session| {
+            handle.try_start_guarded_command(
+                OperationOwner::local_hub(),
+                random_operation_id(),
+                DeviceCommand::ScreenGeometry,
+                OperationAdmissionMetadata::empty(),
+                GuardedCommandFence {
+                    session: Some(expected_session),
+                    observation_epoch: handle.observation_epoch(),
+                    handoff: None,
+                },
+            )
+        };
+        assert!(matches!(
+            submit((6, second_backend.revision)).await,
+            Err(HubCommandError::SessionSuperseded)
+        ));
+        assert!(command_rx.try_recv().is_err());
+        // A contended live mutex or full inbox never waits under the outer
+        // interaction guard, and does not enqueue the rejected request.
+        let held = handle.inner.live.lock().await;
+        assert!(matches!(
+            submit((7, second_backend.revision)).await,
+            Err(HubCommandError::Busy)
+        ));
+        drop(held);
+        for _ in 0..4 {
+            assert!(submit((7, second_backend.revision)).await.is_ok());
+        }
+        assert!(matches!(
+            submit((7, second_backend.revision)).await,
+            Err(HubCommandError::Busy)
+        ));
+        for _ in 0..4 {
+            assert!(matches!(
+                command_rx.try_recv(),
+                Ok(HubRequest::Execute { .. })
+            ));
+        }
+        assert!(command_rx.try_recv().is_err());
+        let initial = handle.observation_epoch();
+        let read = handle
+            .start_command(DeviceCommand::ScreenGeometry)
+            .await
+            .unwrap();
+        assert_eq!(read.observation_epoch, initial);
+        assert!(matches!(
+            command_rx.try_recv(),
+            Ok(HubRequest::Execute { .. })
+        ));
+        let direct = handle
+            .start_command(DeviceCommand::PointerClick {
+                x: 1,
+                y: 2,
+                button: crate::v2_m0::PointerButton::Left,
+            })
+            .await
+            .unwrap();
+        assert_eq!(direct.observation_epoch, initial + 1);
+        assert!(matches!(
+            command_rx.try_recv(),
+            Ok(HubRequest::Execute { .. })
+        ));
+        assert!(matches!(
+            handle
+                .try_start_guarded_command(
+                    OperationOwner::local_hub(),
+                    random_operation_id(),
+                    DeviceCommand::ScreenGeometry,
+                    OperationAdmissionMetadata::empty(),
+                    GuardedCommandFence {
+                        session: Some((7, second_backend.revision)),
+                        observation_epoch: initial,
+                        handoff: None
+                    },
+                )
+                .await,
+            Err(HubCommandError::Busy)
+        ));
+        assert!(command_rx.try_recv().is_err());
+        // A full inbox must not change the observation epoch even for a
+        // potentially effectful command.
+        for _ in 0..4 {
+            submit((7, second_backend.revision)).await.unwrap();
+        }
+        assert!(matches!(
+            handle
+                .try_start_guarded_command(
+                    OperationOwner::local_hub(),
+                    random_operation_id(),
+                    DeviceCommand::PointerClick {
+                        x: 1,
+                        y: 2,
+                        button: crate::v2_m0::PointerButton::Left
+                    },
+                    OperationAdmissionMetadata::empty(),
+                    GuardedCommandFence {
+                        session: Some((7, second_backend.revision)),
+                        observation_epoch: initial + 1,
+                        handoff: None
+                    },
+                )
+                .await,
+            Err(HubCommandError::Busy)
+        ));
+        assert_eq!(handle.observation_epoch(), initial + 1);
+        for _ in 0..4 {
+            assert!(matches!(
+                command_rx.try_recv(),
+                Ok(HubRequest::Execute { .. })
+            ));
+        }
+        // Test the actual Hub Handoff inbox boundary without impersonating
+        // an Agent acknowledgement: dropping the receiver's reply proves
+        // only insertion/retirement, not successful Human control.
+        use crate::v2_m0_transport::RemoteHandoffOperatorCommand;
+        for (command, expected) in [
+            (RemoteHandoffOperatorCommand::Status, initial + 1),
+            (RemoteHandoffOperatorCommand::Begin, initial + 2),
+        ] {
+            let request = RemoteHandoffRequestKind::Operator {
+                command,
+                authority: None,
+            };
+            let call = handle.handoff_request(request);
+            let observe = async {
+                let received = command_rx.recv().await.unwrap();
+                assert!(matches!(received, HubRequest::Handoff { .. }));
+                assert_eq!(handle.observation_epoch(), expected);
+                drop(received);
+            };
+            let (outcome, ()) = tokio::join!(call, observe);
+            assert!(matches!(outcome, Err(HubCommandError::SessionClosed)));
+        }
+        // Exercise the production coordinator and real Hub inbox together.
+        // Force selection capture before a capacity wait, then invalidate,
+        // replace, expire, or supersede it before allowing insertion.
+        use crate::{
+            v2_handoff_coordinator::{
+                HandoffAdmission, HandoffCoordinator, HandoffOperatorCommand,
+                HandoffOperatorControlError, HandoffSessionFence,
+            },
+            v2_m0_trust::AuthenticatedClientPrincipal,
+        };
+        let coordinator = HandoffCoordinator::agent_owned(handle.clone());
+        let principal =
+            AuthenticatedClientPrincipal::new("https://issuer.example", "operator-fixture")
+                .unwrap();
+        let context_id = "ctx_0123456789abcdef0123456789abcdef";
+        let selection_session = Some(HandoffSessionFence {
+            generation: 7,
+            capability_revision: second_backend.revision,
+        });
+        let publish = |ttl| {
+            let command = DeviceCommand::InspectWindowContextual {
+                context_id: context_id.to_owned(),
+                process_id: 12,
+                window_id: 34,
+                query: None,
+                max_elements: 20,
+                max_depth: 5,
+                include_screenshot: false,
+            };
+            let binding = coordinator
+                .prepare_admission(
+                    &principal,
+                    handle.device_id(),
+                    7,
+                    second_backend.revision,
+                    &command,
+                    Some(ttl),
+                )
+                .unwrap();
+            coordinator.publish_admitted_selection(
+                &HandoffAdmission {
+                    binding,
+                    verification: None,
+                    verification_local_to_agent: true,
+                },
+                Some(ttl),
+            );
+        };
+        let epoch = handle.observation_epoch();
+        for case in [
+            "closed",
+            "observed_closed",
+            "replaced",
+            "expired",
+            "superseded",
+            "generation",
+        ] {
+            for _ in 0..4 {
+                submit((7, second_backend.revision)).await.unwrap();
+            }
+            publish(if case == "expired" {
+                Duration::from_millis(300)
+            } else {
+                Duration::from_secs(5)
+            });
+            let admitted = case != "observed_closed";
+            let selection_handle = coordinator
+                .issue_operator_context_handle(admitted, selection_session)
+                .unwrap();
+            let call = coordinator.operator_control_for_context(
+                if admitted {
+                    HandoffOperatorCommand::Begin
+                } else {
+                    HandoffOperatorCommand::RecoverReissue
+                },
+                selection_session,
+                &selection_handle,
+            );
+            tokio::pin!(call);
+            // Poll once into the full inbox's reserve wait, without a timing race.
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(call.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            match case {
+                "closed" | "observed_closed" => coordinator.invalidate_context(context_id),
+                "replaced" => publish(Duration::from_secs(5)),
+                "expired" => tokio::time::sleep(Duration::from_millis(350)).await,
+                "superseded" => {
+                    handle
+                        .inner
+                        .live
+                        .lock()
+                        .await
+                        .as_mut()
+                        .unwrap()
+                        .capability_revision += 1;
+                }
+                "generation" => {
+                    handle.inner.live.lock().await.as_mut().unwrap().generation += 1;
+                }
+                _ => unreachable!(),
+            }
+            for _ in 0..4 {
+                assert!(matches!(
+                    command_rx.try_recv(),
+                    Ok(HubRequest::Execute { .. })
+                ));
+            }
+            let outcome = tokio::time::timeout(Duration::from_secs(2), call)
+                .await
+                .unwrap();
+            if matches!(case, "superseded" | "generation") {
+                assert!(matches!(
+                    outcome,
+                    Err(HandoffOperatorControlError::Runtime(_))
+                ));
+                let mut live = handle.inner.live.lock().await;
+                let live = live.as_mut().unwrap();
+                live.capability_revision = second_backend.revision;
+                live.generation = 7;
+            } else {
+                assert!(
+                    matches!(
+                        outcome,
+                        Err(HandoffOperatorControlError::NoFreshExactWindow)
+                    ),
+                    "{case}"
+                );
+            }
+            assert!(
+                command_rx.try_recv().is_err(),
+                "{case}: no stale operator request may enter the inbox"
+            );
+            assert_eq!(
+                handle.observation_epoch(),
+                epoch,
+                "{case}: refusal must not retire observations"
+            );
+        }
+        // Positive control: a fresh exact selection reaches the same inbox.
+        publish(Duration::from_secs(5));
+        let call = coordinator.operator_control(HandoffOperatorCommand::Begin, selection_session);
+        let observe = async {
+            let request = command_rx.recv().await.unwrap();
+            assert!(matches!(request, HubRequest::Handoff { .. }));
+            assert_eq!(handle.observation_epoch(), epoch + 1);
+            drop(request);
+        };
+        let (outcome, ()) = tokio::join!(call, observe);
+        assert!(matches!(
+            outcome,
+            Err(HandoffOperatorControlError::Runtime(_))
+        ));
+        drop(coordinator);
         drop(handle);
         let _ = std::fs::remove_dir_all(state_dir);
     }

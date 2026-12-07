@@ -11,7 +11,7 @@ Upload uses two northbound semantics:
 1. `browser_stage_upload_file` accepts a path-safe logical filename plus at most 16 MiB of bounded base64 data and returns a context-scoped CUMG file ref.
 2. `browser_upload_file` consumes one to 32 CUMG file refs and one current upload-capable browser element ref.
 
-The Agent materializes upload bytes only below its private state directory. The staging broker creates private directories/files, rejects symlinks/directories/replacements, re-proves canonical regular-file identity and exact size immediately before dispatch, and passes the resulting path only across the southbound Cua adapter boundary. No caller-selected host path is accepted or returned northbound. Public upload refs are principal/context/device-generation/capability-revision bound and atomically consumed before dispatch.
+The Agent materializes upload bytes only below its private state directory. The staging broker creates private directories/files, rejects symlinks/directories/replacements, re-proves canonical regular-file identity and exact size immediately before dispatch, and passes the resulting path only across the southbound Cua adapter boundary. No caller-selected host path is accepted or returned northbound. Public upload refs are principal/context/device-generation/capability-revision bound and atomically consumed at successful contextual inbox insertion, after exact authorization and final re-resolution of the whole upload set. Pre-inbox rejection does not consume them; post-inbox failure does not restore them.
 
 Download uses `browser_download_file` with a current click-capable page ref, a path-safe logical destination name, a mandatory byte ceiling, and an explicit overwrite flag. There is no northbound destination directory/path. The Agent creates a private per-operation download root and the adapter maps the exact `BrowserDownload` authorization to Cua's MCP-host approval bit. Cua writes only below that private root and returns an opaque download id plus byte count. The Agent then independently re-proves that the completed object is a direct regular file in the exact operation directory, rejects symlink/path escape and partial/oversized results, performs a bounded read, and returns a context-scoped result ref plus logical name, byte count, and bounded base64 bytes. The Cua/source URL, server filename, Cua download id, and host path do not become northbound authority.
 
@@ -65,3 +65,39 @@ Browser transfer is complete only while all of the following remain true:
 - V1 production and Cloudflare routing remain unchanged until the separate final V2 cutover decision.
 
 PR #44 remains Draft and unmerged after this acceptance.
+
+### Reclamation failure semantics (#437)
+
+Agent-private staging revokes a handle independently of filesystem deletion.
+If removal fails, its existing record remains as a reclamation obligation;
+retired upload and pending download handles cannot resolve, finalize, or
+be consumed again. Failed post-creation cleanup is likewise retained, and
+failed replacement deletion retains the previous completed download record.
+Retained records still count against the existing per-context transfer
+limits. A completed semantic upload is not converted into a replayable
+failure merely because its private file could not be deleted.
+
+Context and generation cleanup attempt all matching records, remove only
+successfully reclaimed records (including already absent directories), and
+return an I/O failure if any remain. Agent's existing signed cleanup
+acknowledgement therefore reports failure rather than confirmed
+reclamation. Authenticated reconnect retains the existing cleanup-all gate
+before accepting new commands. No automatic user-action retry.
+
+Injected removal-error regressions cover partial context cleanup, unaffected
+other contexts, one-shot consumption despite failed deletion, pending and
+completed downloads, and subsequent successful reclamation. They do not
+prove real OS failure injection or end-to-end cleanup-intent delivery.
+Loss of a close/expiry request before Hub inbox insertion and bounded
+cross-context retention under repeated failures remain #437 acceptance
+work; do not claim this increment guarantees all backend cleanup.
+
+Agent-wide staging record limits now additionally cap upload and
+pending/completed download records at 256 each, including retained failed
+deletions across contexts and principals. The existing 32-per-context
+limit remains. At the declared 16 MiB per-file maximum, admitted records
+represent at most 4 GiB per direction; this is a record/admission bound,
+not an OS filesystem quota or a proof of the size of an in-progress
+provider download. Cross-context capacity and cleanup/reuse are tested
+with small fixture files. Actual resource usage under failure remains
+part of #437 acceptance.

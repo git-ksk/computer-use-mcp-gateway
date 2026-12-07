@@ -48,6 +48,7 @@ struct BrowserBackendRef {
     snapshot_ref: Option<String>,
     actions: Vec<BrowserAction>,
     single_use: bool,
+    latest_inbox_operation: Option<String>,
 }
 
 impl fmt::Debug for BrowserBackendRef {
@@ -85,6 +86,13 @@ pub struct ResolvedBrowserTargetTab {
 pub struct ResolvedBrowserPageRef {
     pub backend_ref: String,
     pub kind: BrowserRefKind,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum BrowserTabInboxKind {
+    DocumentObservation,
+    DialogObservation,
+    Mutation,
 }
 
 pub struct BrowserRefRegistry {
@@ -371,9 +379,10 @@ impl BrowserRefRegistry {
         Ok(())
     }
 
-    /// Continuations are opaque single-use capabilities.
-    pub fn consume_continuation(
-        &mut self,
+    /// Resolve without consuming. Final inbox admission consumes only after
+    /// all authorization, context and session checks have passed.
+    pub fn resolve_continuation(
+        &self,
         context: &InteractionContextBinding,
         target_ref: &str,
         tab_ref: &str,
@@ -386,15 +395,109 @@ impl BrowserRefRegistry {
             continuation_ref,
             &[BrowserRefKind::Continuation],
         )?;
-        let reference = self
+        if !self
             .refs
             .get(continuation_ref)
-            .ok_or(BrowserRefError::UnknownRef)?;
-        if !reference.single_use {
+            .ok_or(BrowserRefError::UnknownRef)?
+            .single_use
+        {
             return Err(BrowserRefError::KindMismatch);
         }
-        self.refs.remove(continuation_ref);
         Ok(resolved.backend_ref)
+    }
+
+    /// Continuations are opaque single-use capabilities.
+    pub fn consume_continuation(
+        &mut self,
+        context: &InteractionContextBinding,
+        target_ref: &str,
+        tab_ref: &str,
+        continuation_ref: &str,
+    ) -> Result<String, BrowserRefError> {
+        let backend_ref =
+            self.resolve_continuation(context, target_ref, tab_ref, continuation_ref)?;
+        self.refs.remove(continuation_ref);
+        Ok(backend_ref)
+    }
+
+    /// Advance the tab at inbox acceptance, not at response publication.
+    /// Existing checked public target/tab refs are stable under the caller's
+    /// interaction guard. Match all aliases of the same backend target/tab.
+    pub(crate) fn record_tab_inbox(
+        &mut self,
+        context: &InteractionContextBinding,
+        target_ref: &str,
+        tab_ref: &str,
+        operation_id: &str,
+        kind: BrowserTabInboxKind,
+    ) -> Result<(), BrowserRefError> {
+        let resolved = self.resolve_target_tab(context, target_ref, tab_ref)?;
+        let targets: std::collections::HashSet<_> = self
+            .refs
+            .values()
+            .filter(|r| {
+                r.context_id == context.id.as_str()
+                    && r.kind == BrowserRefKind::Target
+                    && r.backend_ref == resolved.backend_target
+            })
+            .map(|r| r.public_ref.clone())
+            .collect();
+        let tabs: std::collections::HashSet<_> = self
+            .refs
+            .values()
+            .filter(|r| {
+                r.context_id == context.id.as_str()
+                    && r.kind == BrowserRefKind::Tab
+                    && r.backend_ref == resolved.backend_tab
+                    && r.target_ref.as_ref().is_some_and(|id| targets.contains(id))
+            })
+            .map(|r| r.public_ref.clone())
+            .collect();
+        for id in &tabs {
+            if let Some(r) = self.refs.get_mut(id) {
+                r.latest_inbox_operation = Some(operation_id.to_owned());
+            }
+        }
+        self.refs.retain(|_, r| {
+            let retire = match kind {
+                BrowserTabInboxKind::DocumentObservation => r.kind.snapshot_bound(),
+                BrowserTabInboxKind::DialogObservation => r.kind == BrowserRefKind::Dialog,
+                BrowserTabInboxKind::Mutation => {
+                    r.kind.snapshot_bound() || r.kind == BrowserRefKind::Dialog
+                }
+            };
+            r.context_id != context.id.as_str()
+                || !r.tab_ref.as_ref().is_some_and(|id| tabs.contains(id))
+                || !retire
+        });
+        Ok(())
+    }
+
+    pub(crate) fn require_latest_tab_inbox(
+        &self,
+        context: &InteractionContextBinding,
+        target_ref: &str,
+        tab_ref: &str,
+        operation_id: &str,
+    ) -> Result<(), BrowserRefError> {
+        self.resolve_target_tab(context, target_ref, tab_ref)?;
+        let tab = self.require_kind(tab_ref, context, BrowserRefKind::Tab)?;
+        if tab.latest_inbox_operation.as_deref() != Some(operation_id) {
+            return Err(BrowserRefError::UnknownRef);
+        }
+        Ok(())
+    }
+
+    /// Retire observation-derived authority across this device service.
+    /// Target/tab bindings still require exact backend revalidation; they
+    /// are locators, not proof of the current page or dialog.
+    pub(crate) fn retire_device_observations(&mut self) {
+        self.refs.retain(|_, reference| {
+            !reference.kind.snapshot_bound() && reference.kind != BrowserRefKind::Dialog
+        });
+        for reference in self.refs.values_mut() {
+            reference.latest_inbox_operation = None;
+        }
     }
 
     /// Navigation changes document identity. A caller must inspect again before
@@ -580,6 +683,7 @@ impl BrowserRefRegistry {
                     snapshot_ref: snapshot_ref.map(str::to_owned),
                     actions: actions.to_vec(),
                     single_use,
+                    latest_inbox_operation: None,
                 },
             );
             return Ok(public_ref);
@@ -820,6 +924,109 @@ mod tests {
                 BrowserAction::Click,
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn inbox_retirement_covers_tab_aliases_without_retiring_unrelated_tabs() {
+        let ctx = context(4, 9);
+        let mut refs = BrowserRefRegistry::default();
+        let (target, tab) = bound_tab(&mut refs, &ctx);
+        let (alias_target, alias_tab) = bound_tab(&mut refs, &ctx);
+        let unrelated_tab = refs.mint_tab(&ctx, &target, "different-tab").unwrap();
+        let alias_snapshot = refs
+            .begin_snapshot(&ctx, &alias_target, &alias_tab, "alias-snapshot")
+            .unwrap();
+        let continuation = refs
+            .mint_continuation(&ctx, &alias_target, &alias_tab, &alias_snapshot, "continue")
+            .unwrap();
+        let dialog = refs
+            .mint_dialog(&ctx, &alias_target, &alias_tab, "dialog")
+            .unwrap();
+        let snapshot = refs
+            .begin_snapshot(&ctx, &target, &unrelated_tab, "other-snapshot")
+            .unwrap();
+        let other = refs
+            .mint_action_element(
+                &ctx,
+                &target,
+                &unrelated_tab,
+                &snapshot,
+                "other",
+                &[BrowserAction::Click],
+            )
+            .unwrap();
+        assert_eq!(
+            refs.resolve_continuation(&ctx, &alias_target, &alias_tab, &continuation),
+            Ok("continue".into())
+        );
+        refs.record_tab_inbox(
+            &ctx,
+            &target,
+            &tab,
+            "document-read",
+            BrowserTabInboxKind::DocumentObservation,
+        )
+        .unwrap();
+        assert!(
+            refs.resolve_dialog(&ctx, &alias_target, &alias_tab, &dialog)
+                .is_ok()
+        );
+        assert!(
+            refs.resolve_continuation(&ctx, &alias_target, &alias_tab, &continuation)
+                .is_err()
+        );
+        let alias_snapshot = refs
+            .begin_snapshot(&ctx, &alias_target, &alias_tab, "alias-refresh")
+            .unwrap();
+        let continuation = refs
+            .mint_continuation(
+                &ctx,
+                &alias_target,
+                &alias_tab,
+                &alias_snapshot,
+                "continue-new",
+            )
+            .unwrap();
+        refs.record_tab_inbox(
+            &ctx,
+            &target,
+            &tab,
+            "dialog-read",
+            BrowserTabInboxKind::DialogObservation,
+        )
+        .unwrap();
+        assert!(
+            refs.resolve_dialog(&ctx, &alias_target, &alias_tab, &dialog)
+                .is_err()
+        );
+        assert!(
+            refs.resolve_continuation(&ctx, &alias_target, &alias_tab, &continuation)
+                .is_ok()
+        );
+        refs.record_tab_inbox(
+            &ctx,
+            &alias_target,
+            &alias_tab,
+            "navigation",
+            BrowserTabInboxKind::Mutation,
+        )
+        .unwrap();
+        assert!(
+            refs.resolve_continuation(&ctx, &alias_target, &alias_tab, &continuation)
+                .is_err()
+        );
+        assert!(
+            refs.require_latest_tab_inbox(&ctx, &target, &tab, "dialog-read")
+                .is_err()
+        );
+        assert!(
+            refs.require_latest_tab_inbox(&ctx, &target, &tab, "navigation")
+                .is_ok()
+        );
+        assert!(
+            refs.resolve_action(&ctx, &target, &unrelated_tab, &other, BrowserAction::Click)
+                .is_ok()
         );
     }
 

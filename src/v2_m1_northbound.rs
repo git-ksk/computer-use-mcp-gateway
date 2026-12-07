@@ -1134,10 +1134,67 @@ fn log_northbound_operation_requested(
     );
 }
 
+// At most one compact inspection baseline per context; no raw UI labels,
+// values, screenshots, provider tokens or persistent state in this cache.
+const MAX_DELTA_BASELINES: usize = 128;
+// Active contexts and unreclaimed obligations share this bound. Refuse
+// new contexts rather than forget a failed cleanup.
+const MAX_TRACKED_INTERACTION_CONTEXTS: usize = 128;
+const CONTEXT_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
+
+enum ContextCleanupState {
+    Pending,
+    Submitted {
+        generation: u64,
+        receiver: crate::v2_m1_hub::BackendCleanupReceiver,
+    },
+    Unconfirmed {
+        generation: u64,
+    },
+}
+
+struct RetiredInteractionContext {
+    cleanup: ContextCleanupState,
+}
+
+type WindowElementDigest = [u8; 32];
+
+struct WindowDeltaElements {
+    digests: Vec<WindowElementDigest>,
+    parent_indices: Vec<Option<usize>>,
+}
+
+struct WindowDeltaBaseline {
+    target: (u32, u64),
+    bounds: (u32, u32),
+    complete: bool,
+    digests: Vec<WindowElementDigest>,
+    snapshot_ref: String, // comparison identity only; never action authority
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WindowDeltaArgs {
+    base_snapshot_ref: Option<String>,
+}
+
+struct WindowDeltaRequest {
+    base_snapshot_ref: Option<String>,
+    bounds: (u32, u32),
+}
+
 struct NorthboundInteractionState {
     contexts: InteractionContextManager,
+    retired: std::collections::HashMap<InteractionContextId, RetiredInteractionContext>,
+    maintenance_running: bool,
     refs: ScopedBackendRefRegistry,
     browser_refs: BrowserRefRegistry,
+    delta_baselines: std::collections::HashMap<InteractionContextId, WindowDeltaBaseline>,
+    // Metadata follows the existing context lifecycle.
+    observation_epoch: u64,
+    native_observations: std::collections::HashMap<InteractionContextId, String>,
+    browser_bindings: std::collections::HashMap<InteractionContextId, String>,
+    expanding_scope: HashSet<InteractionContextId>,
 }
 
 impl NorthboundInteractionState {
@@ -1145,18 +1202,291 @@ impl NorthboundInteractionState {
         Self {
             contexts: InteractionContextManager::new(InteractionContextLimits::default())
                 .expect("static interaction-context limits are valid"),
+            retired: std::collections::HashMap::new(),
+            maintenance_running: false,
             refs: ScopedBackendRefRegistry::new(DEFAULT_MAX_REFS_PER_CONTEXT)
                 .expect("static scoped-ref limit is valid"),
             browser_refs: BrowserRefRegistry::new(DEFAULT_MAX_BROWSER_REFS_PER_CONTEXT)
                 .expect("static browser-ref limit is valid"),
+            delta_baselines: std::collections::HashMap::new(),
+            observation_epoch: 0,
+            native_observations: std::collections::HashMap::new(),
+            browser_bindings: std::collections::HashMap::new(),
+            expanding_scope: HashSet::new(),
         }
+    }
+
+    fn validate_expected_binding(
+        &mut self,
+        principal: &AuthenticatedClientPrincipal,
+        expected: &InteractionContextBinding,
+        device_id: &str,
+        generation: u64,
+        revision: u64,
+        now_ms: u64,
+    ) -> Result<InteractionContextBinding, McpError> {
+        let live = self
+            .contexts
+            .validate_and_touch(
+                &expected.id,
+                principal,
+                device_id,
+                generation,
+                revision,
+                now_ms,
+            )
+            .map_err(|_| stale_context_error())?;
+        if live.device_generation != expected.device_generation
+            || live.capability_revision != expected.capability_revision
+            || live.scope != expected.scope
+            || self.expanding_scope.contains(&expected.id)
+        {
+            return Err(stale_context_error());
+        }
+        Ok(live)
+    }
+
+    fn validate_inbox_binding(
+        &self,
+        principal: &AuthenticatedClientPrincipal,
+        expected: &InteractionContextBinding,
+        now_ms: u64,
+    ) -> Result<(), McpError> {
+        let live = self
+            .contexts
+            .validate(
+                &expected.id,
+                principal,
+                &expected.device_id,
+                expected.device_generation,
+                expected.capability_revision,
+                now_ms,
+            )
+            .map_err(|_| stale_context_error())?;
+        if live.scope != expected.scope || self.expanding_scope.contains(&expected.id) {
+            return Err(stale_context_error());
+        }
+        Ok(())
+    }
+
+    fn check_native_ref(
+        &self,
+        binding: &InteractionContextBinding,
+        proof: &NativeRefProof,
+        resolved: &str,
+    ) -> Result<(), McpError> {
+        if self
+            .refs
+            .resolve_window(
+                &proof.public_ref,
+                binding,
+                ScopedRefKind::Element,
+                proof.target,
+            )
+            .ok()
+            != Some(resolved)
+        {
+            return Err(stale_native_ref_error());
+        }
+        Ok(())
+    }
+
+    fn sync_observation_epoch(&mut self, epoch: u64) {
+        if self.observation_epoch != epoch {
+            self.retire_device_ui_observations();
+            self.observation_epoch = epoch;
+        }
+    }
+
+    fn retire_device_ui_observations(&mut self) {
+        self.refs.retire_native_observations();
+        self.browser_refs.retire_device_observations();
+        self.native_observations.clear();
+        self.browser_bindings.clear();
+        // Delta baselines are comparison-only, not action authority.
+        // Retaining their digests lets a subsequent full backend
+        // observation still be compacted even after an intervening action.
+    }
+
+    fn record_native_inspection(&mut self, id: &InteractionContextId, operation_id: &str) {
+        // Backend sessions may supersede earlier tokens even when an
+        // inspection fails. Keep compact digests, not prior action authority.
+        self.refs.invalidate_window_refs(id);
+        self.native_observations
+            .insert(id.clone(), operation_id.to_owned());
+    }
+
+    fn require_latest_native_inspection(
+        &self,
+        id: &InteractionContextId,
+        operation_id: &str,
+    ) -> Result<(), McpError> {
+        if self.expanding_scope.contains(id)
+            || self.native_observations.get(id).map(String::as_str) != Some(operation_id)
+        {
+            return Err(semantic_refusal_error(
+                "Inspection was superseded; inspect again",
+                "window_snapshot_superseded",
+            ));
+        }
+        Ok(())
+    }
+
+    fn record_browser_inbox(&mut self, prepared: PreparedBrowserCall, operation_id: &str) {
+        // Called only after the same guarded resolver and successful enqueue.
+        self.refs.discard_resolved_refs(&prepared.upload_refs);
+        match (&prepared.public_target_ref, &prepared.public_tab_ref) {
+            (Some(target), Some(tab)) => {
+                use crate::v2_browser_refs::BrowserTabInboxKind;
+                let kind = match prepared.command {
+                    BrowserBackendCommand::Inspect { .. } => {
+                        BrowserTabInboxKind::DocumentObservation
+                    }
+                    BrowserBackendCommand::Dialog {
+                        action: BrowserDialogAction::Inspect,
+                        ..
+                    } => BrowserTabInboxKind::DialogObservation,
+                    _ => BrowserTabInboxKind::Mutation,
+                };
+                self.browser_refs
+                    .record_tab_inbox(&prepared.binding, target, tab, operation_id, kind)
+                    .expect("checked browser tab remains present under interaction guard");
+            }
+            (None, None) => {
+                self.browser_refs
+                    .invalidate_context(prepared.binding.id.as_str());
+                self.browser_bindings
+                    .insert(prepared.binding.id, operation_id.to_owned());
+            }
+            _ => unreachable!("browser resolver returns complete target/tab pair"),
+        }
+    }
+
+    fn require_browser_publication(
+        &self,
+        prepared: &PreparedBrowserCall,
+        result: &DeviceResult,
+        operation_id: &str,
+    ) -> Result<(), McpError> {
+        match result {
+            DeviceResult::Browser {
+                result: BrowserBackendResult::Bound { .. },
+            } => {
+                if self
+                    .browser_bindings
+                    .get(&prepared.binding.id)
+                    .map(String::as_str)
+                    != Some(operation_id)
+                {
+                    return Err(browser_ref_error_to_mcp(BrowserRefError::UnknownRef));
+                }
+            }
+            DeviceResult::Browser {
+                result:
+                    BrowserBackendResult::Snapshot { .. } | BrowserBackendResult::DialogObserved { .. },
+            } => {
+                self.browser_refs
+                    .require_latest_tab_inbox(
+                        &prepared.binding,
+                        prepared
+                            .public_target_ref
+                            .as_deref()
+                            .ok_or_else(browser_public_ref_internal_error)?,
+                        prepared
+                            .public_tab_ref
+                            .as_deref()
+                            .ok_or_else(browser_public_ref_internal_error)?,
+                        operation_id,
+                    )
+                    .map_err(browser_ref_error_to_mcp)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn forget_context_metadata(&mut self, id: &InteractionContextId) {
+        self.delta_baselines.remove(id);
+        self.native_observations.remove(id);
+        self.browser_bindings.remove(id);
+        self.expanding_scope.remove(id);
+    }
+
+    fn retire_context(&mut self, id: &InteractionContextId) {
+        self.refs.invalidate_context(id);
+        self.browser_refs.invalidate_context(id.as_str());
+        self.forget_context_metadata(id);
+        self.retired
+            .entry(id.clone())
+            .or_insert(RetiredInteractionContext {
+                cleanup: ContextCleanupState::Pending,
+            });
+    }
+
+    fn has_context_capacity(&self) -> bool {
+        self.contexts.len().saturating_add(self.retired.len()) < MAX_TRACKED_INTERACTION_CONTEXTS
+    }
+
+    // Retry only a proven pre-dispatch refusal or exact retired-context
+    // cleanup on a newer authenticated generation. Backend lifecycle end
+    // is idempotent by adapter contract; no semantic action is replayed.
+    fn poll_cleanup(&mut self, hub: &HubHandle, coordinator: Option<&HandoffCoordinator>) {
+        self.poll_cleanup_with(|id, after_generation| {
+            if let Some(coordinator) = coordinator {
+                coordinator.invalidate_context(id.as_str());
+            }
+            hub.try_end_backend_interaction_session(id.as_str().to_owned(), after_generation)
+        });
+    }
+
+    fn poll_cleanup_with(
+        &mut self,
+        mut submit: impl FnMut(
+            &InteractionContextId,
+            Option<u64>,
+        ) -> Result<
+            (u64, crate::v2_m1_hub::BackendCleanupReceiver),
+            HubCommandError,
+        >,
+    ) {
+        self.retired.retain(|id, record| {
+            match &mut record.cleanup {
+                ContextCleanupState::Pending | ContextCleanupState::Unconfirmed { .. } => {
+                    let after_generation = match &record.cleanup {
+                        ContextCleanupState::Unconfirmed { generation } => Some(*generation),
+                        _ => None,
+                    };
+                    if let Ok((generation, receiver)) = submit(id, after_generation) {
+                        record.cleanup = ContextCleanupState::Submitted { generation, receiver };
+                    }
+                    true
+                }
+                ContextCleanupState::Submitted { generation, receiver } => {
+                    let outcome = match &*receiver.borrow() {
+                        Some(Ok(true)) => return false,
+                        // Hub's bounded control queue rejected before sending.
+                        Some(Err(HubCommandError::Busy)) => Some(ContextCleanupState::Pending),
+                        Some(_) => Some(ContextCleanupState::Unconfirmed { generation: *generation }),
+                        None if receiver.has_changed().is_err() => Some(ContextCleanupState::Unconfirmed { generation: *generation }),
+                        None => None,
+                    };
+                    if let Some(outcome) = outcome {
+                        if matches!(outcome, ContextCleanupState::Unconfirmed { .. }) {
+                            tracing::warn!(event = "v2_backend_session_cleanup_unconfirmed",
+                                "retaining an unconfirmed cleanup obligation without logging its identity");
+                        }
+                        record.cleanup = outcome;
+                    }
+                    true
+                }
+            }
+        });
     }
 
     fn prune_expired(&mut self, now_ms: u64) -> Vec<InteractionContextId> {
         let expired = self.contexts.prune(now_ms);
         for context_id in &expired {
-            self.refs.invalidate_context(context_id);
-            self.browser_refs.invalidate_context(context_id.as_str());
+            self.retire_context(context_id);
         }
         expired
     }
@@ -1182,6 +1512,9 @@ impl NorthboundInteractionState {
             .invalidate_capability_revision(device_id, revision);
         self.browser_refs
             .invalidate_capability_revision(device_id, revision);
+        for context_id in &invalidated {
+            self.retire_context(context_id);
+        }
         invalidated
     }
 }
@@ -1191,7 +1524,12 @@ struct PreparedBrowserCall {
     command: BrowserBackendCommand,
     public_target_ref: Option<String>,
     public_tab_ref: Option<String>,
-    public_dialog_ref: Option<String>,
+    upload_refs: Vec<String>,
+}
+
+struct BrowserInboxProof {
+    tool_name: String,
+    arguments: Option<JsonObject>,
 }
 
 struct NorthboundOperationCall {
@@ -1199,11 +1537,25 @@ struct NorthboundOperationCall {
     audit: OperationAuditMetadata,
 }
 
-/// Private binding between the exact finalized CUMG command and the semantic
-/// constraint decision that admitted it. Ordinary northbound dispatch consumes
-/// only this wrapper so constrained fields cannot be rebuilt after authorization.
+/// The original public identity must survive early backend-token resolution
+/// until the final inbox check. This proof never crosses the Agent wire.
+struct NativeRefProof {
+    public_ref: String,
+    target: (u32, u64),
+}
+
+struct PreparedContextualCommand {
+    command: DeviceCommand,
+    binding: Option<InteractionContextBinding>,
+    native_ref: Option<NativeRefProof>,
+}
+
+/// Private binding between the exact finalized CUMG command and its semantic
+/// authorization decision. Dispatch never rebuilds constrained fields.
 struct AuthorizedSemanticCommand {
     command: DeviceCommand,
+    native_ref: Option<NativeRefProof>,
+    browser_proof: Option<BrowserInboxProof>,
     recovery_target: Option<OperationRecoveryTarget>,
     semantic_constraint: Option<SemanticConstraintAdmissionEvidence>,
 }
@@ -1217,6 +1569,8 @@ pub struct V2NorthboundMcp {
     handoff_coordinator: Option<Arc<HandoffCoordinator>>,
     status_provider: Option<Arc<dyn OperatorStatusProvider>>,
     interactions: Arc<TokioMutex<NorthboundInteractionState>>,
+    // Immutable process-local key shared by clones, not by the mutable registry.
+    delta_key: Arc<ring::hmac::Key>,
 }
 
 /// Replacement seam for delegated authorization and generic policy engines.
@@ -1263,6 +1617,10 @@ impl V2NorthboundMcp {
             handoff_coordinator: None,
             status_provider: None,
             interactions: Arc::new(TokioMutex::new(NorthboundInteractionState::new())),
+            delta_key: Arc::new(ring::hmac::Key::new(
+                ring::hmac::HMAC_SHA256,
+                &rand::random::<[u8; 32]>(),
+            )),
         }
     }
 
@@ -1382,6 +1740,8 @@ impl V2NorthboundMcp {
         }
         Ok(AuthorizedSemanticCommand {
             command,
+            native_ref: None,
+            browser_proof: None,
             recovery_target,
             semantic_constraint,
         })
@@ -1404,51 +1764,97 @@ impl V2NorthboundMcp {
             })
     }
 
-    async fn cleanup_backend_sessions(&self, contexts: Vec<InteractionContextId>) {
-        for context_id in contexts {
-            if let Some(coordinator) = self.handoff_coordinator.as_ref() {
-                coordinator.invalidate_context(context_id.as_str());
-            }
-            if let Err(error) = self
+    /// Serialize the live-session read with context state transitions. Never
+    /// hold the interaction lock across backend cleanup or command execution.
+    /// An older request cannot apply an earlier session observation after a
+    /// newer request has fenced the registry.
+    async fn with_live_interactions<T>(
+        &self,
+        update: impl FnOnce(
+            &mut NorthboundInteractionState,
+            u64,
+            &CapabilityAdvertisement,
+            u64,
+        ) -> Result<T, McpError>,
+    ) -> Result<T, McpError> {
+        {
+            let mut state = self.interactions.lock().await;
+            let (generation, capabilities) = self
                 .hub
-                .end_backend_interaction_session(context_id.as_str().to_owned())
+                .current_session_binding()
                 .await
-            {
-                tracing::warn!(
-                    event = "v2_backend_session_cleanup_unavailable",
-                    outcome = "failed",
-                    error_code = error.safe_error_code(),
-                    "backend interaction-session cleanup was unavailable without logging context identity"
-                );
-            }
+                .ok_or_else(|| semantic_refusal_error("Agent is offline", "agent_offline"))?;
+            let now_ms = unix_time_ms()
+                .map_err(|_| McpError::internal_error("System clock unavailable", None))?;
+            state.prune_expired(now_ms);
+            state.fence_live_binding(self.hub.device_id(), generation, capabilities.revision);
+            state.poll_cleanup(&self.hub, self.handoff_coordinator.as_deref());
+            state.sync_observation_epoch(self.hub.observation_epoch());
+            update(&mut state, generation, &capabilities, now_ms)
         }
     }
 
-    async fn open_interaction_context(
+    /// One lazy maintenance task per shared registry, not per context or call.
+    /// It never owns the registry across sleeps or awaits durable/backend I/O.
+    /// When empty it stops under the same guard used to create a context.
+    fn ensure_context_maintenance(&self, state: &mut NorthboundInteractionState) {
+        if state.maintenance_running {
+            return;
+        }
+        state.maintenance_running = true;
+        let registry = Arc::downgrade(&self.interactions);
+        let hub = self.hub.clone();
+        let coordinator = self.handoff_coordinator.as_ref().map(Arc::downgrade);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(CONTEXT_MAINTENANCE_INTERVAL).await;
+                let Some(registry) = registry.upgrade() else {
+                    return;
+                };
+                let Ok(mut state) = registry.try_lock() else {
+                    continue;
+                };
+                if let Ok(now_ms) = unix_time_ms() {
+                    state.prune_expired(now_ms);
+                }
+                // The read and fence are ordered under the interaction guard,
+                // just like foreground calls; never apply a stale sampled binding.
+                if let Some((generation, capabilities)) = hub.try_current_session_binding() {
+                    state.fence_live_binding(hub.device_id(), generation, capabilities.revision);
+                }
+                let coordinator = coordinator.as_ref().and_then(|weak| weak.upgrade());
+                state.poll_cleanup(&hub, coordinator.as_deref());
+                if state.contexts.is_empty() && state.retired.is_empty() {
+                    state.maintenance_running = false;
+                    return;
+                }
+            }
+        });
+    }
+
+    async fn create_interaction_context(
         &self,
         principal: &AuthenticatedClientPrincipal,
-    ) -> Result<CallToolResponse, McpError> {
-        let (generation, capabilities) = self
-            .hub
-            .current_session_binding()
-            .await
-            .ok_or_else(|| semantic_refusal_error("Agent is offline", "agent_offline"))?;
-        if !self.context_access_allowed(principal, Some(&capabilities)) {
-            return Err(McpError::invalid_request(
-                "No authorized live Computer Use capability is available",
-                None,
-            ));
-        }
-        let now_ms = unix_time_ms()
-            .map_err(|_| McpError::internal_error("System clock unavailable", None))?;
-        let (binding, invalidated) = {
-            let mut state = self.interactions.lock().await;
-            let mut invalidated = state.prune_expired(now_ms);
-            invalidated.extend(state.fence_live_binding(
-                self.hub.device_id(),
-                generation,
-                capabilities.revision,
-            ));
+    ) -> Result<InteractionContextBinding, McpError> {
+        self.with_live_interactions(|state, generation, capabilities, now_ms| {
+            if !self.context_access_allowed(principal, Some(capabilities)) {
+                return Err(McpError::invalid_request(
+                    "No authorized live Computer Use capability is available",
+                    None,
+                ));
+            }
+            if !state.has_context_capacity() {
+                tracing::warn!(
+                    event = "v2_interaction_context_capacity_exhausted",
+                    active = state.contexts.len(),
+                    retired = state.retired.len(),
+                    "context capacity exhausted; close unused contexts or inspect unconfirmed cleanup",
+                );
+                return Err(semantic_refusal_error(
+                    "Interaction context capacity exhausted; close unused contexts or contact the operator",
+                    "interaction_context_unavailable",
+                ));
+            }
             let binding = state
                 .contexts
                 .open(
@@ -1459,11 +1865,31 @@ impl V2NorthboundMcp {
                     now_ms,
                 )
                 .map_err(|_| {
-                    McpError::invalid_request("Interaction context could not be opened", None)
+                    semantic_refusal_error(
+                        "Interaction context could not be opened",
+                        "interaction_context_unavailable",
+                    )
                 })?;
-            (binding, invalidated)
-        };
-        self.cleanup_backend_sessions(invalidated).await;
+            if state.retired.contains_key(&binding.id) {
+                let _ = state
+                    .contexts
+                    .close(&binding.id, principal, self.hub.device_id());
+                return Err(semantic_refusal_error(
+                    "Interaction context identifier unavailable",
+                    "interaction_context_unavailable",
+                ));
+            }
+            self.ensure_context_maintenance(state);
+            Ok(binding)
+        })
+        .await
+    }
+
+    async fn open_interaction_context(
+        &self,
+        principal: &AuthenticatedClientPrincipal,
+    ) -> Result<CallToolResponse, McpError> {
+        let binding = self.create_interaction_context(principal).await?;
         let payload = json!({
             "context_id": binding.id.as_str(),
             "scope": "window_scoped",
@@ -1471,6 +1897,74 @@ impl V2NorthboundMcp {
             "capability_revision": binding.capability_revision,
         });
         Ok(CallToolResult::success(vec![ContentBlock::text(payload.to_string())]).into())
+    }
+
+    /// Open a fresh window-scoped context and perform exactly one read-only
+    /// inspection. The ordinary authorization/dispatch path remains the only
+    /// execution authority. A failed inspection must not expose usable refs.
+    async fn inspect_with_new_context(
+        &self,
+        principal: &AuthenticatedClientPrincipal,
+        mut args: InspectWindowArgs,
+        operation: NorthboundOperationCall,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let created = self.create_interaction_context(principal).await?;
+        let context_id = created.id.as_str().to_owned();
+        let target = (args.process_id, args.window_id);
+        let delta = args.take_delta_request();
+        args.context_id = Some(context_id.clone());
+        let mut execution_failed = false;
+        let result = async {
+            let PreparedContextualCommand {
+                command,
+                binding,
+                native_ref,
+            } = self
+                .prepare_contextual_command(principal, args.into_command())
+                .await?;
+            let binding = binding.ok_or_else(|| {
+                McpError::internal_error("New inspection lost its interaction binding", None)
+            })?;
+            let mut authorized = self.authorize_final_command(principal, command, None)?;
+            authorized.native_ref = native_ref;
+            let inspection_id = operation.operation_id.clone();
+            let snapshot = self
+                .execute_command(principal, authorized, Some(&binding), operation, context)
+                .await
+                .inspect_err(|_| {
+                    execution_failed = true;
+                })?;
+            let (snapshot, live, compact) = self
+                .publicize_window_snapshot(
+                    principal,
+                    &binding,
+                    target,
+                    snapshot,
+                    delta,
+                    &inspection_id,
+                )
+                .await?;
+            if let Some(compact) = compact {
+                return Ok(
+                    CallToolResult::success(vec![ContentBlock::text(compact.to_string())]).into(),
+                );
+            }
+            window_snapshot_response(snapshot, Some(&live))
+        }
+        .await;
+        if result.is_err() {
+            // Only close the context created by this call. Failure or a lost
+            // transport response never triggers another inspection or action.
+            // Any context left by an abruptly dropped request is bounded by
+            // the existing owner quota and expiry, just like explicit open.
+            let _ = self.close_interaction_context(principal, &context_id).await;
+        }
+        match result {
+            Ok(response) => Ok(response),
+            Err(error) if execution_failed => Ok(execution_error_response(error)),
+            Err(error) => Err(error),
+        }
     }
 
     async fn close_interaction_context(
@@ -1491,28 +1985,37 @@ impl V2NorthboundMcp {
                         None,
                     )
                 })?;
-            state.refs.invalidate_context(&id);
-            state.browser_refs.invalidate_context(id.as_str());
+            state.retire_context(&id);
+            state.poll_cleanup(&self.hub, self.handoff_coordinator.as_deref());
         }
-        if let Some(coordinator) = self.handoff_coordinator.as_ref() {
-            coordinator.invalidate_context(id.as_str());
-        }
-        let backend_session_ended = match self
-            .hub
-            .end_backend_interaction_session(id.as_str().to_owned())
-            .await
-        {
-            Ok(ended) => ended,
-            Err(error) => {
-                tracing::warn!(
-                    event = "v2_backend_session_cleanup_unavailable",
-                    outcome = "failed",
-                    error_code = error.safe_error_code(),
-                    "backend interaction-session cleanup was unavailable without logging context identity"
-                );
-                false
+        // Only the explicit close waits for confirmation. Its receiver
+        // stays in the registry even if this HTTP request disappears.
+        // A bounded wait never turns an unknown cleanup into success.
+        let backend_session_ended = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let receiver = {
+                    let mut state = self.interactions.lock().await;
+                    state.poll_cleanup(&self.hub, self.handoff_coordinator.as_deref());
+                    match state.retired.get(&id).map(|record| &record.cleanup) {
+                        None => return true,
+                        Some(ContextCleanupState::Unconfirmed { .. }) => return false,
+                        Some(ContextCleanupState::Submitted { receiver, .. }) => {
+                            Some(receiver.clone())
+                        }
+                        Some(ContextCleanupState::Pending) => None,
+                    }
+                };
+                if let Some(mut receiver) = receiver {
+                    // Wait without holding the registry lock; cancellation
+                    // drops only this clone, not the authoritative receiver.
+                    let _ = receiver.wait_for(|result| result.is_some()).await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
             }
-        };
+        })
+        .await
+        .unwrap_or(false);
         Ok(CallToolResult::success(vec![ContentBlock::text(
             json!({
                 "closed": true,
@@ -1530,38 +2033,20 @@ impl V2NorthboundMcp {
     ) -> Result<InteractionContextBinding, McpError> {
         let id = InteractionContextId::parse(context_id)
             .map_err(|_| McpError::invalid_params("Invalid interaction context id", None))?;
-        let (generation, capabilities) = self
-            .hub
-            .current_session_binding()
-            .await
-            .ok_or_else(|| McpError::invalid_request("Agent is offline", None))?;
-        let now_ms = unix_time_ms()
-            .map_err(|_| McpError::internal_error("System clock unavailable", None))?;
-        let (result, invalidated) = {
-            let mut state = self.interactions.lock().await;
-            let mut invalidated = state.prune_expired(now_ms);
-            invalidated.extend(state.fence_live_binding(
-                self.hub.device_id(),
-                generation,
-                capabilities.revision,
-            ));
-            let result = state.contexts.validate_and_touch(
-                &id,
-                principal,
-                self.hub.device_id(),
-                generation,
-                capabilities.revision,
-                now_ms,
-            );
-            (result, invalidated)
-        };
-        self.cleanup_backend_sessions(invalidated).await;
-        result.map_err(|_| {
-            semantic_refusal_error(
-                "Interaction context is invalid, stale, or expired",
-                "interaction_context_stale",
-            )
+        self.with_live_interactions(|state, generation, capabilities, now_ms| {
+            state
+                .contexts
+                .validate_and_touch(
+                    &id,
+                    principal,
+                    self.hub.device_id(),
+                    generation,
+                    capabilities.revision,
+                    now_ms,
+                )
+                .map_err(|_| stale_context_error())
         })
+        .await
     }
 
     async fn validate_browser_interaction_context(
@@ -1579,7 +2064,7 @@ impl V2NorthboundMcp {
         &self,
         principal: &AuthenticatedClientPrincipal,
         mut command: DeviceCommand,
-    ) -> Result<(DeviceCommand, Option<InteractionContextBinding>), McpError> {
+    ) -> Result<PreparedContextualCommand, McpError> {
         if matches!(
             command,
             DeviceCommand::Screenshot
@@ -1592,9 +2077,13 @@ impl V2NorthboundMcp {
                 "interaction_context_required",
             ));
         }
-        let context_id = command_interaction_context_id(&command).map(ToOwned::to_owned);
+        let context_id = command.interaction_context_id().map(ToOwned::to_owned);
         let Some(context_id) = context_id else {
-            return Ok((command, None));
+            return Ok(PreparedContextualCommand {
+                command,
+                binding: None,
+                native_ref: None,
+            });
         };
         let binding = self
             .validate_interaction_context(principal, &context_id)
@@ -1615,12 +2104,17 @@ impl V2NorthboundMcp {
                 "window_scope_context_required",
             ));
         }
-        if let Some(element_ref) = command_scoped_ui_element_ref_mut(&mut command) {
+        let mut native_ref = None;
+        if let Some((target, element_ref)) = command_scoped_ui_element_ref_mut(&mut command) {
+            let proof = NativeRefProof {
+                public_ref: element_ref.clone(),
+                target,
+            };
             let backend_ref = {
                 let state = self.interactions.lock().await;
                 state
                     .refs
-                    .resolve(element_ref, &binding, ScopedRefKind::Element)
+                    .resolve_window(element_ref, &binding, ScopedRefKind::Element, target)
                     .map(str::to_owned)
                     .map_err(|_| {
                         semantic_refusal_error(
@@ -1630,15 +2124,24 @@ impl V2NorthboundMcp {
                     })?
             };
             *element_ref = backend_ref;
+            native_ref = Some(proof);
         }
-        Ok((command, Some(binding)))
+        Ok(PreparedContextualCommand {
+            command,
+            binding: Some(binding),
+            native_ref,
+        })
     }
 
     async fn publicize_window_snapshot(
         &self,
-        binding: &InteractionContextBinding,
+        principal: &AuthenticatedClientPrincipal,
+        expected: &InteractionContextBinding,
+        target: (u32, u64),
         result: DeviceResult,
-    ) -> Result<DeviceResult, McpError> {
+        delta: Option<WindowDeltaRequest>,
+        inspection_id: &str,
+    ) -> Result<(DeviceResult, InteractionContextBinding, Option<Value>), McpError> {
         let DeviceResult::WindowSnapshot {
             snapshot_ref,
             process_id,
@@ -1648,39 +2151,188 @@ impl V2NorthboundMcp {
             screenshot,
         } = result
         else {
-            return Ok(result);
+            return Err(semantic_refusal_error(
+                "Inspection did not return a window snapshot",
+                "window_snapshot_target_mismatch",
+            ));
         };
-        let mut state = self.interactions.lock().await;
-        let public_snapshot = state
-            .refs
-            .mint(binding, ScopedRefKind::Snapshot, &snapshot_ref)
-            .map_err(|_| McpError::internal_error("Scoped snapshot ref limit exceeded", None))?;
+        if (process_id, window_id) != target {
+            return Err(semantic_refusal_error(
+                "Inspection did not return the exact requested window",
+                "window_snapshot_target_mismatch",
+            ));
+        }
+        // Prepare CPU-heavy digests before taking the shared interaction lock.
+        // The guarded publication below rechecks the latest live observation.
+        // Check uniqueness before allocating public refs. Commit the
+        // entire new batch or none; never restore retired authority.
         let mut remap = BTreeMap::new();
         for element in &elements {
-            let public = state
-                .refs
-                .mint(binding, ScopedRefKind::Element, &element.element_ref)
-                .map_err(|_| McpError::internal_error("Scoped element ref limit exceeded", None))?;
+            if remap
+                .insert(element.element_ref.clone(), String::new())
+                .is_some()
+            {
+                return Err(semantic_refusal_error(
+                    "Window snapshot contains duplicate element references",
+                    "window_snapshot_invalid",
+                ));
+            }
+        }
+        let WindowDeltaElements {
+            digests,
+            parent_indices,
+        } = if delta.is_some() {
+            if screenshot.is_some() || elements.len() > MAX_UI_ELEMENTS {
+                return Err(semantic_refusal_error(
+                    "Invalid compact snapshot",
+                    "window_snapshot_invalid",
+                ));
+            }
+            window_delta_digests(&self.delta_key, &elements)?
+        } else {
+            WindowDeltaElements {
+                digests: Vec::new(),
+                parent_indices: Vec::new(),
+            }
+        };
+        let (binding, public_snapshot, public_refs, changed) = self
+            .with_live_interactions(|state, generation, capabilities, now_ms| {
+                let binding = state.validate_expected_binding(
+                    principal,
+                    expected,
+                    self.hub.device_id(),
+                    generation,
+                    capabilities.revision,
+                    now_ms,
+                )?;
+                state.require_latest_native_inspection(&binding.id, inspection_id)?;
+                let previous = state.delta_baselines.get(&binding.id);
+                if delta.is_some()
+                    && previous.is_none()
+                    && state.delta_baselines.len() >= MAX_DELTA_BASELINES
+                {
+                    return Err(semantic_refusal_error(
+                        "Compact snapshot cache is full; use ordinary inspection",
+                        "ui_ref_unavailable",
+                    ));
+                }
+                let changed = delta.as_ref().and_then(|request| {
+                    let base = previous?;
+                    if request.base_snapshot_ref.as_deref() != Some(base.snapshot_ref.as_str())
+                        || request.base_snapshot_ref.is_none()
+                        || base.target != target
+                        || base.bounds != request.bounds
+                        || !base.complete
+                        || !elements_complete
+                        || base.digests.len() != digests.len()
+                    {
+                        return None;
+                    }
+                    Some(
+                        base.digests
+                            .iter()
+                            .zip(&digests)
+                            .enumerate()
+                            .filter_map(|(index, (old, new))| (old != new).then_some(index))
+                            .collect::<Vec<_>>(),
+                    )
+                });
+                let raw_refs: Vec<_> =
+                    std::iter::once((ScopedRefKind::Snapshot, snapshot_ref.as_str()))
+                        .chain(
+                            elements.iter().map(|element| {
+                                (ScopedRefKind::Element, element.element_ref.as_str())
+                            }),
+                        )
+                        .collect();
+                let mut public_refs = state
+                    .refs
+                    .mint_window_batch(&binding, target, &raw_refs, &[])
+                    .map_err(|_| {
+                        semantic_refusal_error(
+                            "Scoped snapshot references could not be allocated",
+                            "ui_ref_unavailable",
+                        )
+                    })?
+                    .into_iter();
+                let public_snapshot = public_refs
+                    .next()
+                    .expect("snapshot batch always includes snapshot");
+                if let Some(request) = delta.as_ref() {
+                    state.delta_baselines.insert(
+                        binding.id.clone(),
+                        WindowDeltaBaseline {
+                            target,
+                            bounds: request.bounds,
+                            complete: elements_complete,
+                            digests,
+                            snapshot_ref: public_snapshot.clone(),
+                        },
+                    );
+                }
+                Ok((binding, public_snapshot, public_refs, changed))
+            })
+            .await?;
+        // Only the registry transaction and baseline comparison run under
+        // the lock. Remapping, JSON allocation and exact size selection do not.
+        // A concurrent retirement remains authoritative at the next admission.
+        for (element, public) in elements.iter().zip(public_refs) {
             remap.insert(element.element_ref.clone(), public);
         }
         for element in &mut elements {
-            let raw = element.element_ref.clone();
-            element.element_ref = remap.get(&raw).cloned().ok_or_else(|| {
-                McpError::internal_error("Scoped element ref rewrite failed", None)
-            })?;
+            element.element_ref = remap[&element.element_ref].clone();
             element.parent_ref = element
                 .parent_ref
                 .as_ref()
-                .and_then(|raw_parent| remap.get(raw_parent).cloned());
+                .and_then(|parent| remap.get(parent).cloned());
         }
-        Ok(DeviceResult::WindowSnapshot {
-            snapshot_ref: public_snapshot,
-            process_id,
-            window_id,
-            elements,
-            elements_complete,
-            screenshot,
-        })
+        let compact = delta.map(|request| {
+            let mut full = json!({
+                "type": "window_snapshot",
+                "snapshot_ref": public_snapshot,
+                "process_id": process_id, "window_id": window_id,
+                "elements": elements, "elements_complete": elements_complete,
+                "screenshot": null, "delta_status": "full",
+                "context_id": binding.id.as_str(), "scope": "window_scoped",
+                "device_generation": binding.device_generation,
+                "capability_revision": binding.capability_revision,
+                "previous_delta_refs_invalidated": true,
+            });
+            if let Some(changed) = changed {
+                let patch = json!({
+                    "type": "window_snapshot_delta",
+                    "base_snapshot_ref": request.base_snapshot_ref,
+                    "snapshot_ref": public_snapshot,
+                    "process_id": process_id, "window_id": window_id,
+                    "context_id": binding.id.as_str(),
+                    "device_generation": binding.device_generation,
+                    "capability_revision": binding.capability_revision,
+                    "elements_complete": true,
+                    "element_refs": elements.iter().map(|element| &element.element_ref).collect::<Vec<_>>(),
+                    "parent_indices": parent_indices,
+                    "changes": changed.iter().map(|&index| json!({"index":index, "element":elements[index]})).collect::<Vec<_>>(),
+                    "previous_delta_refs_invalidated": true,
+                });
+                // The exact encoded JSON payload must be smaller; no
+                // assertion about HTTP/TLS bytes or provider-side work.
+                if patch.to_string().len() < full.to_string().len() {
+                    full = patch;
+                }
+            }
+            full
+        });
+        Ok((
+            DeviceResult::WindowSnapshot {
+                snapshot_ref: public_snapshot,
+                process_id,
+                window_id,
+                elements,
+                elements_complete,
+                screenshot,
+            },
+            binding,
+            compact,
+        ))
     }
 
     async fn prepare_browser_call(
@@ -1689,13 +2341,37 @@ impl V2NorthboundMcp {
         tool_name: &str,
         arguments: Option<JsonObject>,
     ) -> Result<PreparedBrowserCall, McpError> {
+        let context_id = arguments
+            .as_ref()
+            .and_then(|args| args.get("context_id"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpError::invalid_params("Missing browser context_id", None))?;
+        let binding = self
+            .validate_browser_interaction_context(principal, context_id)
+            .await?;
+        let state = self.interactions.lock().await;
+        Self::resolve_browser_call(&state, binding, tool_name, arguments)
+    }
+
+    fn resolve_browser_call(
+        state: &NorthboundInteractionState,
+        binding: InteractionContextBinding,
+        tool_name: &str,
+        arguments: Option<JsonObject>,
+    ) -> Result<PreparedBrowserCall, McpError> {
+        if binding.scope != InteractionScope::WindowScoped
+            || arguments
+                .as_ref()
+                .and_then(|args| args.get("context_id"))
+                .and_then(Value::as_str)
+                != Some(binding.id.as_str())
+        {
+            return Err(stale_context_error());
+        }
         match tool_name {
             TOOL_BROWSER_PREPARE => {
                 let request: BrowserPrepareRequest = parse_arguments(arguments)?;
                 request.validate().map_err(browser_contract_error_to_mcp)?;
-                let binding = self
-                    .validate_browser_interaction_context(principal, &request.context_id)
-                    .await?;
                 Ok(PreparedBrowserCall {
                     binding,
                     command: BrowserBackendCommand::Prepare {
@@ -1708,15 +2384,12 @@ impl V2NorthboundMcp {
                     },
                     public_target_ref: None,
                     public_tab_ref: None,
-                    public_dialog_ref: None,
+                    upload_refs: Vec::new(),
                 })
             }
             TOOL_BROWSER_BIND => {
                 let request: BrowserBindRequest = parse_arguments(arguments)?;
                 request.validate().map_err(browser_contract_error_to_mcp)?;
-                let binding = self
-                    .validate_browser_interaction_context(principal, &request.context_id)
-                    .await?;
                 Ok(PreparedBrowserCall {
                     binding,
                     command: BrowserBackendCommand::Bind {
@@ -1726,17 +2399,13 @@ impl V2NorthboundMcp {
                     },
                     public_target_ref: None,
                     public_tab_ref: None,
-                    public_dialog_ref: None,
+                    upload_refs: Vec::new(),
                 })
             }
             TOOL_BROWSER_INSPECT => {
                 let request: BrowserInspectRequest = parse_arguments(arguments)?;
                 request.validate().map_err(browser_contract_error_to_mcp)?;
-                let binding = self
-                    .validate_browser_interaction_context(principal, &request.context_id)
-                    .await?;
                 let (resolved, backend_scope_ref, backend_continuation) = {
-                    let mut state = self.interactions.lock().await;
                     let resolved = state
                         .browser_refs
                         .resolve_target_tab(&binding, &request.target_ref, &request.tab_ref)
@@ -1763,7 +2432,7 @@ impl V2NorthboundMcp {
                         .map(|continuation_ref| {
                             state
                                 .browser_refs
-                                .consume_continuation(
+                                .resolve_continuation(
                                     &binding,
                                     &request.target_ref,
                                     &request.tab_ref,
@@ -1787,19 +2456,13 @@ impl V2NorthboundMcp {
                     },
                     public_target_ref: Some(request.target_ref),
                     public_tab_ref: Some(request.tab_ref),
-                    public_dialog_ref: None,
+                    upload_refs: Vec::new(),
                 })
             }
             TOOL_BROWSER_NAVIGATE => {
                 let request: BrowserNavigateRequest = parse_arguments(arguments)?;
                 request.validate().map_err(browser_contract_error_to_mcp)?;
-                let binding = self
-                    .validate_browser_interaction_context(principal, &request.context_id)
-                    .await?;
-                let resolved = self
-                    .interactions
-                    .lock()
-                    .await
+                let resolved = state
                     .browser_refs
                     .resolve_target_tab(&binding, &request.target_ref, &request.tab_ref)
                     .map_err(browser_ref_error_to_mcp)?;
@@ -1813,17 +2476,13 @@ impl V2NorthboundMcp {
                     },
                     public_target_ref: Some(request.target_ref),
                     public_tab_ref: Some(request.tab_ref),
-                    public_dialog_ref: None,
+                    upload_refs: Vec::new(),
                 })
             }
             TOOL_BROWSER_CLICK => {
                 let request: BrowserClickRequest = parse_arguments(arguments)?;
                 request.validate().map_err(browser_contract_error_to_mcp)?;
-                let binding = self
-                    .validate_browser_interaction_context(principal, &request.context_id)
-                    .await?;
                 let (resolved, target) = {
-                    let state = self.interactions.lock().await;
                     let resolved = state
                         .browser_refs
                         .resolve_target_tab(&binding, &request.target_ref, &request.tab_ref)
@@ -1861,17 +2520,13 @@ impl V2NorthboundMcp {
                     },
                     public_target_ref: Some(request.target_ref),
                     public_tab_ref: Some(request.tab_ref),
-                    public_dialog_ref: None,
+                    upload_refs: Vec::new(),
                 })
             }
             TOOL_BROWSER_TYPE => {
                 let request: BrowserTypeRequest = parse_arguments(arguments)?;
                 request.validate().map_err(browser_contract_error_to_mcp)?;
-                let binding = self
-                    .validate_browser_interaction_context(principal, &request.context_id)
-                    .await?;
                 let (resolved, element) = {
-                    let state = self.interactions.lock().await;
                     let resolved = state
                         .browser_refs
                         .resolve_target_tab(&binding, &request.target_ref, &request.tab_ref)
@@ -1901,17 +2556,13 @@ impl V2NorthboundMcp {
                     },
                     public_target_ref: Some(request.target_ref),
                     public_tab_ref: Some(request.tab_ref),
-                    public_dialog_ref: None,
+                    upload_refs: Vec::new(),
                 })
             }
             TOOL_BROWSER_DIALOG => {
                 let request: BrowserDialogRequest = parse_arguments(arguments)?;
                 request.validate().map_err(browser_contract_error_to_mcp)?;
-                let binding = self
-                    .validate_browser_interaction_context(principal, &request.context_id)
-                    .await?;
                 let (resolved, backend_dialog_id) = {
-                    let state = self.interactions.lock().await;
                     let resolved = state
                         .browser_refs
                         .resolve_target_tab(&binding, &request.target_ref, &request.tab_ref)
@@ -1947,17 +2598,13 @@ impl V2NorthboundMcp {
                     },
                     public_target_ref: Some(request.target_ref),
                     public_tab_ref: Some(request.tab_ref),
-                    public_dialog_ref: request.dialog_ref,
+                    upload_refs: Vec::new(),
                 })
             }
             TOOL_BROWSER_POINTER => {
                 let request: BrowserPointerRequest = parse_arguments(arguments)?;
                 request.validate().map_err(browser_contract_error_to_mcp)?;
-                let binding = self
-                    .validate_browser_interaction_context(principal, &request.context_id)
-                    .await?;
                 let (resolved, element, destination) = {
-                    let state = self.interactions.lock().await;
                     let resolved = state
                         .browser_refs
                         .resolve_target_tab(&binding, &request.target_ref, &request.tab_ref)
@@ -2012,17 +2659,13 @@ impl V2NorthboundMcp {
                     },
                     public_target_ref: Some(request.target_ref),
                     public_tab_ref: Some(request.tab_ref),
-                    public_dialog_ref: None,
+                    upload_refs: Vec::new(),
                 })
             }
             TOOL_BROWSER_UPLOAD_FILE => {
                 let request: BrowserUploadRequest = parse_arguments(arguments)?;
                 request.validate().map_err(browser_contract_error_to_mcp)?;
-                let binding = self
-                    .validate_browser_interaction_context(principal, &request.context_id)
-                    .await?;
                 let (resolved, element, staged_files) = {
-                    let mut state = self.interactions.lock().await;
                     let resolved = state
                         .browser_refs
                         .resolve_target_tab(&binding, &request.target_ref, &request.tab_ref)
@@ -2039,7 +2682,7 @@ impl V2NorthboundMcp {
                         .map_err(browser_ref_error_to_mcp)?;
                     let handles = state
                         .refs
-                        .consume_many(&request.file_refs, &binding, ScopedRefKind::UploadFile)
+                        .resolve_many(&request.file_refs, &binding, ScopedRefKind::UploadFile)
                         .map_err(scoped_ref_error_to_mcp)?;
                     let files = handles
                         .into_iter()
@@ -2060,17 +2703,13 @@ impl V2NorthboundMcp {
                     },
                     public_target_ref: Some(request.target_ref),
                     public_tab_ref: Some(request.tab_ref),
-                    public_dialog_ref: None,
+                    upload_refs: request.file_refs,
                 })
             }
             TOOL_BROWSER_DOWNLOAD => {
                 let request: BrowserDownloadRequest = parse_arguments(arguments)?;
                 request.validate().map_err(browser_contract_error_to_mcp)?;
-                let binding = self
-                    .validate_browser_interaction_context(principal, &request.context_id)
-                    .await?;
                 let (resolved, element) = {
-                    let state = self.interactions.lock().await;
                     let resolved = state
                         .browser_refs
                         .resolve_target_tab(&binding, &request.target_ref, &request.tab_ref)
@@ -2103,7 +2742,7 @@ impl V2NorthboundMcp {
                     },
                     public_target_ref: Some(request.target_ref),
                     public_tab_ref: Some(request.tab_ref),
-                    public_dialog_ref: None,
+                    upload_refs: Vec::new(),
                 })
             }
             _ => Err(McpError::invalid_params("Unknown V2 browser tool", None)),
@@ -2169,12 +2808,22 @@ impl V2NorthboundMcp {
             ));
         }
         let file_ref = self
-            .interactions
-            .lock()
+            .with_live_interactions(|state, generation, capabilities, now_ms| {
+                let live = state.validate_expected_binding(
+                    principal,
+                    &binding,
+                    self.hub.device_id(),
+                    generation,
+                    capabilities.revision,
+                    now_ms,
+                )?;
+                state
+                    .refs
+                    .mint(&live, ScopedRefKind::UploadFile, &backend_file_handle)
+                    .map_err(scoped_ref_mint_error_to_mcp)
+            })
             .await
-            .refs
-            .mint(&binding, ScopedRefKind::UploadFile, &backend_file_handle)
-            .map_err(scoped_ref_mint_error_to_mcp)?;
+            .map_err(|error| mcp_error_with_operation_id(error, &public_operation_id))?;
         browser_json_response(
             serde_json::to_value(BrowserStagedUploadResult { file_ref, bytes }).map_err(|_| {
                 McpError::internal_error("Browser upload staging response failed", None)
@@ -2191,7 +2840,7 @@ impl V2NorthboundMcp {
         context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let prepared = match self
-            .prepare_browser_call(principal, tool_name, arguments)
+            .prepare_browser_call(principal, tool_name, arguments.clone())
             .await
         {
             Ok(prepared) => prepared,
@@ -2200,7 +2849,11 @@ impl V2NorthboundMcp {
         let command = DeviceCommand::Browser {
             command: prepared.command.clone(),
         };
-        let authorized = self.authorize_final_command(principal, command, None)?;
+        let mut authorized = self.authorize_final_command(principal, command, None)?;
+        authorized.browser_proof = Some(BrowserInboxProof {
+            tool_name: tool_name.to_owned(),
+            arguments,
+        });
         let public_operation_id = operation.operation_id.clone();
         let result = match self
             .execute_command(
@@ -2220,11 +2873,41 @@ impl V2NorthboundMcp {
                 )));
             }
         };
-        self.publicize_browser_result(prepared, result).await
+        // Only reference-bearing observations need a current context to
+        // publish refs. Completed mutations retain their evidence even if a
+        // concurrent close invalidated their context before the response.
+        let publishes_refs = matches!(
+            &result,
+            DeviceResult::Browser {
+                result: BrowserBackendResult::Bound { .. }
+                    | BrowserBackendResult::Snapshot { .. }
+                    | BrowserBackendResult::DialogObserved { .. }
+                    | BrowserBackendResult::DownloadCompleted { .. },
+            }
+        );
+        let response = if publishes_refs {
+            self.with_live_interactions(|state, generation, capabilities, now_ms| {
+                state.validate_expected_binding(
+                    principal,
+                    &prepared.binding,
+                    self.hub.device_id(),
+                    generation,
+                    capabilities.revision,
+                    now_ms,
+                )?;
+                state.require_browser_publication(&prepared, &result, &public_operation_id)?;
+                Self::publicize_browser_result(state, prepared, result)
+            })
+            .await
+        } else {
+            let mut state = self.interactions.lock().await;
+            Self::publicize_browser_result(&mut state, prepared, result)
+        };
+        response.map_err(|error| mcp_error_with_operation_id(error, &public_operation_id))
     }
 
-    async fn publicize_browser_result(
-        &self,
+    fn publicize_browser_result(
+        state: &mut NorthboundInteractionState,
         prepared: PreparedBrowserCall,
         result: DeviceResult,
     ) -> Result<CallToolResponse, McpError> {
@@ -2261,9 +2944,24 @@ impl V2NorthboundMcp {
                     window_id,
                     tabs,
                 },
-                BrowserBackendCommand::Bind { .. },
+                BrowserBackendCommand::Bind {
+                    process_id: expected_pid,
+                    window_id: expected_window,
+                    ..
+                },
             ) => {
-                let mut state = self.interactions.lock().await;
+                let mut unique_tabs = HashSet::with_capacity(tabs.len());
+                if process_id != *expected_pid
+                    || window_id != *expected_window
+                    || tabs
+                        .iter()
+                        .any(|tab| !unique_tabs.insert(tab.backend_tab_id.as_str()))
+                {
+                    return Err(McpError::internal_error(
+                        "Browser binding result violated exact target contract",
+                        None,
+                    ));
+                }
                 let mut minted = Vec::with_capacity(tabs.len() + 1);
                 let target_ref = match state
                     .browser_refs
@@ -2332,7 +3030,6 @@ impl V2NorthboundMcp {
                     .public_tab_ref
                     .as_deref()
                     .ok_or_else(browser_public_ref_internal_error)?;
-                let mut state = self.interactions.lock().await;
                 let mut minted = Vec::with_capacity(action_refs.len() + content_refs.len() + 2);
                 let snapshot_ref = state
                     .browser_refs
@@ -2404,20 +3101,20 @@ impl V2NorthboundMcp {
                     complete,
                     omitted,
                     continuation_ref,
-                    screenshot_base64: screenshot.as_ref().map(|image| image.data_base64.clone()),
+                    // The image is emitted as an MCP image block below; the
+                    // metadata field has always been null on this path.
+                    screenshot_base64: None,
                     screenshot_width: screenshot.as_ref().map(|image| image.width_pixels),
                     screenshot_height: screenshot.as_ref().map(|image| image.height_pixels),
                     viewport_css_width: screenshot.as_ref().map(|image| image.viewport_css_width),
                     viewport_css_height: screenshot.as_ref().map(|image| image.viewport_css_height),
                 };
-                drop(state);
                 let value = serde_json::to_value(snapshot).map_err(|_| {
                     McpError::internal_error("Browser snapshot serialization failed", None)
                 })?;
                 if let Some(image) = screenshot {
                     let mut metadata = value;
                     if let Some(object) = metadata.as_object_mut() {
-                        object.insert("screenshot_base64".into(), Value::Null);
                         object.insert("screenshot_mime_type".into(), json!(image.mime_type));
                         object.insert(
                             "pixel_to_css_scale_x_millionths".into(),
@@ -2438,7 +3135,6 @@ impl V2NorthboundMcp {
                 }
             }
             (BrowserBackendResult::NavigationCompleted, BrowserBackendCommand::Navigate { .. }) => {
-                self.invalidate_browser_document(&prepared).await?;
                 browser_json_response(json!({
                     "type": "browser_navigation_completed",
                     "completed": true,
@@ -2485,9 +3181,7 @@ impl V2NorthboundMcp {
                         McpError::internal_error("Browser dialog identity was missing", None)
                     })?;
                     Some(
-                        self.interactions
-                            .lock()
-                            .await
+                        state
                             .browser_refs
                             .mint_dialog(&prepared.binding, target_ref, tab_ref, backend_dialog_id)
                             .map_err(browser_ref_mint_error_to_mcp)?,
@@ -2512,30 +3206,10 @@ impl V2NorthboundMcp {
                     action: BrowserDialogAction::Accept | BrowserDialogAction::Dismiss,
                     ..
                 },
-            ) => {
-                let target_ref = prepared
-                    .public_target_ref
-                    .as_deref()
-                    .ok_or_else(browser_public_ref_internal_error)?;
-                let tab_ref = prepared
-                    .public_tab_ref
-                    .as_deref()
-                    .ok_or_else(browser_public_ref_internal_error)?;
-                let dialog_ref = prepared
-                    .public_dialog_ref
-                    .as_deref()
-                    .ok_or_else(browser_public_ref_internal_error)?;
-                self.interactions
-                    .lock()
-                    .await
-                    .browser_refs
-                    .complete_dialog(&prepared.binding, target_ref, tab_ref, dialog_ref)
-                    .map_err(browser_ref_error_to_mcp)?;
-                browser_json_response(json!({
-                    "type": "browser_dialog_completed",
-                    "completed": true,
-                }))
-            }
+            ) => browser_json_response(json!({
+                "type": "browser_dialog_completed",
+                "completed": true,
+            })),
             (BrowserBackendResult::PointerCompleted, BrowserBackendCommand::Pointer { .. }) => {
                 browser_json_response(json!({
                     "type": "browser_pointer_completed",
@@ -2565,27 +3239,29 @@ impl V2NorthboundMcp {
                     ..
                 },
             ) => {
-                let decoded_bytes = STANDARD.decode(data_base64.as_bytes()).map_err(|_| {
+                // Reject out-of-contract metadata and oversized encoded
+                // data before allocating a decoded copy.
+                let invalid_download = || {
                     McpError::internal_error(
                         "Browser download result violated the bounded contract",
                         None,
                     )
-                })?;
+                };
                 if destination_name != *requested_name
                     || bytes_written > *max_bytes
                     || bytes_written > MAX_BROWSER_DOWNLOAD_BYTES
                     || data_base64.len() > MAX_BROWSER_DOWNLOAD_BASE64_BYTES
-                    || u64::try_from(decoded_bytes.len()).ok() != Some(bytes_written)
                 {
-                    return Err(McpError::internal_error(
-                        "Browser download result violated the bounded contract",
-                        None,
-                    ));
+                    return Err(invalid_download());
                 }
-                let download_ref = self
-                    .interactions
-                    .lock()
-                    .await
+                let decoded_bytes = STANDARD
+                    .decode(data_base64.as_bytes())
+                    .map_err(|_| invalid_download())?;
+                if u64::try_from(decoded_bytes.len()).ok() != Some(bytes_written) {
+                    return Err(invalid_download());
+                }
+                drop(decoded_bytes);
+                let download_ref = state
                     .refs
                     .mint(
                         &prepared.binding,
@@ -2610,26 +3286,6 @@ impl V2NorthboundMcp {
                 None,
             )),
         }
-    }
-
-    async fn invalidate_browser_document(
-        &self,
-        prepared: &PreparedBrowserCall,
-    ) -> Result<(), McpError> {
-        let target_ref = prepared
-            .public_target_ref
-            .as_deref()
-            .ok_or_else(browser_public_ref_internal_error)?;
-        let tab_ref = prepared
-            .public_tab_ref
-            .as_deref()
-            .ok_or_else(browser_public_ref_internal_error)?;
-        self.interactions
-            .lock()
-            .await
-            .browser_refs
-            .invalidate_tab_document(&prepared.binding, target_ref, tab_ref)
-            .map_err(browser_ref_error_to_mcp)
     }
 
     async fn tools_for(&self, principal: &AuthenticatedClientPrincipal) -> Vec<Tool> {
@@ -2815,28 +3471,206 @@ impl V2NorthboundMcp {
         if !coordinator.protects_agent_command(command) {
             return Ok(None);
         }
-        let (generation, capabilities) = self
-            .hub
-            .current_session_binding()
-            .await
-            .ok_or_else(|| McpError::invalid_request("Agent is offline", None))?;
-        coordinator
-            .admit_agent_with_context_valid_for(
+        let prepared = if let Some(binding) = interaction_binding {
+            self.with_live_interactions(|state, generation, capabilities, now_ms| {
+                if generation != binding.device_generation
+                    || capabilities.revision != binding.capability_revision
+                {
+                    return Err(stale_context_error());
+                }
+                state.validate_inbox_binding(principal, binding, now_ms)?;
+                Ok(coordinator.prepare_admission(
+                    principal,
+                    self.hub.device_id(),
+                    generation,
+                    capabilities.revision,
+                    command,
+                    handoff_context_valid_for(binding),
+                ))
+            })
+            .await?
+        } else {
+            let (generation, capabilities) = self
+                .hub
+                .current_session_binding()
+                .await
+                .ok_or_else(|| McpError::invalid_request("Agent is offline", None))?;
+            coordinator.prepare_admission(
                 principal,
                 self.hub.device_id(),
                 generation,
                 capabilities.revision,
                 command,
-                interaction_binding.and_then(handoff_context_valid_for),
+                None,
             )
-            .await
-            .map_err(|error| match error {
-                HandoffCoordinatorError::AuthoritySuspended => McpError::invalid_request(
-                    "Agent authority is suspended by an active operator handoff",
-                    None,
-                ),
-                _ => McpError::invalid_request("Operator handoff coordinator unavailable", None),
+        };
+        let Some(prepared) = prepared else {
+            return Ok(None);
+        };
+        let admission =
+            coordinator
+                .resolve_admission(prepared)
+                .await
+                .map_err(|error| match error {
+                    HandoffCoordinatorError::AuthoritySuspended => McpError::invalid_request(
+                        "Agent authority is suspended by an active operator handoff",
+                        None,
+                    ),
+                    _ => {
+                        McpError::invalid_request("Operator handoff coordinator unavailable", None)
+                    }
+                })?;
+        if let Some(binding) = interaction_binding {
+            // The asynchronous provider decision cannot recreate an observed
+            // or admitted selection after close, expiry, or generation change.
+            self.with_live_interactions(|state, generation, capabilities, now_ms| {
+                if generation != binding.device_generation
+                    || capabilities.revision != binding.capability_revision
+                {
+                    return Err(stale_context_error());
+                }
+                state.validate_inbox_binding(principal, binding, now_ms)?;
+                coordinator
+                    .publish_admitted_selection(&admission, handoff_context_valid_for(binding));
+                Ok(())
             })
+            .await?;
+        } else {
+            // No contextual window exists on this path.
+            debug_assert!(admission.binding.surface.is_none());
+        }
+        Ok(Some(admission))
+    }
+
+    /// Opt-in, bounded one-action/one-observation composition. No exclusive
+    /// workflow lane, implicit focus, generic batching, or automatic replay.
+    async fn action_with_post_verification(
+        &self,
+        principal: &AuthenticatedClientPrincipal,
+        action: AuthorizedSemanticCommand,
+        binding: Option<&InteractionContextBinding>,
+        post: PostVerifyArgs,
+        operation: NorthboundOperationCall,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let binding = binding
+            .filter(|binding| binding.scope == InteractionScope::WindowScoped)
+            .ok_or_else(|| {
+                semantic_refusal_params_error(
+                    "post_verify requires a window-scoped interaction context",
+                    "window_scope_context_required",
+                )
+            })?;
+        let verify = post.into_command(&action.command)?;
+        // Preflight both permissions and semantic constraints before any
+        // mutation. Recheck the live binding and capability at each phase.
+        self.authorize_final_command(principal, verify.clone(), None)?;
+        self.validate_post_verify_binding(principal, binding)
+            .await?;
+        let action_id = operation.operation_id.clone();
+        let action_result = match self
+            .execute_command(principal, action, Some(binding), operation, context)
+            .await
+        {
+            Ok(
+                result @ (DeviceResult::PointerClickCompleted | DeviceResult::TypeTextCompleted),
+            ) => result,
+            Ok(_) => {
+                return Err(mcp_error_with_operation_id(
+                    McpError::internal_error("Action result mismatch", None),
+                    &action_id,
+                ));
+            }
+            Err(error) => {
+                return Ok(execution_error_response(mcp_error_with_operation_id(
+                    error, &action_id,
+                )));
+            }
+        };
+
+        // A completed action stays completed even if observation is denied,
+        // interrupted, unsatisfied or unavailable. Never repeat the action.
+        let mut response = json!({
+            "type": "action_with_post_verification",
+            "operation_id": action_id,
+            "action": action_result,
+            "action_completed": true,
+            "verified": false,
+            "retry_safe": false,
+        });
+        let mut verification_id = None;
+        let observed = async {
+            if context.ct.is_cancelled() {
+                return Err(operation_cancelled_error());
+            }
+            let live = self
+                .validate_post_verify_binding(principal, binding)
+                .await?;
+            let authorized = self.authorize_final_command(principal, verify.clone(), None)?;
+            let id = self.hub.new_operation_id();
+            verification_id = Some(id.clone());
+            log_northbound_operation_requested(
+                &id,
+                self.hub.device_id(),
+                DeviceCapability::VerifyUiState,
+                context.client_info(),
+            );
+            let result = self
+                .execute_command(
+                    principal,
+                    authorized,
+                    Some(&live),
+                    NorthboundOperationCall {
+                        operation_id: id,
+                        audit: OperationAuditMetadata::empty(),
+                    },
+                    context,
+                )
+                .await?;
+            self.validate_post_verify_binding(principal, &live).await?;
+            Ok::<_, McpError>(result)
+        }
+        .await;
+        response["verification_operation_id"] = json!(verification_id);
+        response["verification_attempted"] = json!(verification_id.is_some());
+        match observed {
+            Ok(result) => {
+                let (verified, verification) = post_verification_result(&verify, result);
+                response["verified"] = json!(verified);
+                response["verification"] = verification;
+            }
+            Err(error) => {
+                response["verification"] = json!({
+                    "status": "unavailable",
+                    "error": execution_error_payload(error),
+                });
+            }
+        }
+        Ok(CallToolResult::success(vec![ContentBlock::text(response.to_string())]).into())
+    }
+
+    async fn validate_post_verify_binding(
+        &self,
+        principal: &AuthenticatedClientPrincipal,
+        expected: &InteractionContextBinding,
+    ) -> Result<InteractionContextBinding, McpError> {
+        self.with_live_interactions(|state, generation, capabilities, now_ms| {
+            if !capabilities.supports(DeviceCapability::VerifyUiState) {
+                return Err(semantic_refusal_error(
+                    "UI verification capability is unavailable",
+                    "capability_unavailable",
+                ));
+            }
+            state.validate_expected_binding(
+                principal,
+                expected,
+                self.hub.device_id(),
+                generation,
+                capabilities.revision,
+                now_ms,
+            )
+        })
+        .await
     }
 
     async fn execute_command(
@@ -2847,11 +3681,17 @@ impl V2NorthboundMcp {
         operation: NorthboundOperationCall,
         context: &RequestContext<RoleServer>,
     ) -> Result<DeviceResult, McpError> {
+        let _latency = crate::v2_observability::StageTimer::start(
+            crate::v2_observability::LatencyStage::NorthboundExecution,
+        );
         let AuthorizedSemanticCommand {
-            command,
+            mut command,
+            native_ref,
+            browser_proof,
             recovery_target,
             semantic_constraint,
         } = authorized;
+        let verification_contract = command.ui_verification_contract();
         let handoff = self
             .handoff_admission(principal, &command, interaction_binding)
             .await?;
@@ -2869,7 +3709,126 @@ impl V2NorthboundMcp {
             recovery_target,
             semantic_constraint,
         };
-        let pending = if let Some(admission) = handoff.as_ref() {
+        if let (Some(binding), Some(admission)) = (interaction_binding, handoff.as_ref())
+            && (binding.device_generation != admission.binding.generation
+                || binding.capability_revision != admission.binding.capability_revision)
+        {
+            return Err(semantic_refusal_error(
+                "Interaction context changed before dispatch",
+                "interaction_context_stale",
+            ));
+        }
+        if context.ct.is_cancelled() {
+            return Err(operation_cancelled_error());
+        }
+        let retire_ui = command.retires_device_ui_observations();
+        let pending = if interaction_binding.is_some() || retire_ui {
+            let mut state = self.interactions.lock().await;
+            state.sync_observation_epoch(self.hub.observation_epoch());
+            if let Some(binding) = interaction_binding {
+                let now_ms = unix_time_ms()
+                    .map_err(|_| McpError::internal_error("System clock unavailable", None))?;
+                state.validate_inbox_binding(principal, binding, now_ms)?;
+                match (
+                    native_ref.as_ref(),
+                    command_scoped_ui_element_ref_mut(&mut command),
+                ) {
+                    (Some(proof), Some((target, resolved))) if target == proof.target => {
+                        state.check_native_ref(binding, proof, resolved)?;
+                    }
+                    (None, None) => {}
+                    _ => return Err(stale_native_ref_error()),
+                }
+            } else if native_ref.is_some()
+                || browser_proof.is_some()
+                || command.interaction_context_id().is_some()
+            {
+                return Err(stale_context_error());
+            }
+            let browser = match (browser_proof, &command) {
+                (Some(proof), DeviceCommand::Browser { command: finalized }) => {
+                    let prepared = Self::resolve_browser_call(
+                        &state,
+                        interaction_binding.ok_or_else(stale_context_error)?.clone(),
+                        &proof.tool_name,
+                        proof.arguments,
+                    )?;
+                    if &prepared.command != finalized {
+                        return Err(browser_ref_error_to_mcp(BrowserRefError::UnknownRef));
+                    }
+                    Some(prepared)
+                }
+                (None, DeviceCommand::Browser { .. }) | (Some(_), _) => {
+                    return Err(browser_public_ref_internal_error());
+                }
+                (None, _) => None,
+            };
+            if context.ct.is_cancelled() {
+                return Err(operation_cancelled_error());
+            }
+            let inspection = matches!(command, DeviceCommand::InspectWindowContextual { .. });
+            let expansion = matches!(command, DeviceCommand::ExpandInteractionScope { .. });
+            // Invalidate before the expansion can enter the Hub inbox.
+            // A rejected expansion conservatively requires a fresh selection.
+            if expansion
+                && let (Some(binding), Some(coordinator)) =
+                    (interaction_binding, self.handoff_coordinator.as_ref())
+            {
+                coordinator.invalidate_context(binding.id.as_str());
+            }
+            let remote_handoff = handoff
+                .as_ref()
+                .filter(|admission| admission.verification_local_to_agent)
+                .map(|admission| admission.binding.remote_authority());
+            let expected_session = interaction_binding
+                .map(|binding| (binding.device_generation, binding.capability_revision))
+                .or_else(|| {
+                    handoff.as_ref().map(|admission| {
+                        (
+                            admission.binding.generation,
+                            admission.binding.capability_revision,
+                        )
+                    })
+                });
+            let pending = self
+                .hub
+                .try_start_guarded_command(
+                    owner.clone(),
+                    operation_id.clone(),
+                    command,
+                    metadata,
+                    crate::v2_m1_hub::GuardedCommandFence {
+                        session: expected_session,
+                        observation_epoch: state.observation_epoch,
+                        handoff: remote_handoff,
+                    },
+                )
+                .await;
+            if let Ok(accepted) = &pending {
+                // Use the epoch captured at insertion, not a later load
+                // which could hide another producer's intervening mutation.
+                state.sync_observation_epoch(accepted.observation_epoch);
+                if let Some(prepared) = browser {
+                    state.record_browser_inbox(prepared, &operation_id);
+                }
+                if let Some(binding) = interaction_binding {
+                    if inspection {
+                        state.record_native_inspection(&binding.id, &operation_id);
+                    }
+                    if expansion {
+                        // Lost response cannot reopen the old scope. Explicit
+                        // close/reopen is required if expansion cannot settle.
+                        state.expanding_scope.insert(binding.id.clone());
+                        state.refs.invalidate_window_refs(&binding.id);
+                        state.native_observations.remove(&binding.id);
+                        state.browser_bindings.remove(&binding.id);
+                        state.browser_refs.invalidate_context(binding.id.as_str());
+                        state.delta_baselines.remove(&binding.id);
+                    }
+                }
+            }
+            pending
+        } else if let Some(admission) = handoff.as_ref() {
             if admission.verification_local_to_agent {
                 self.hub
                     .start_command_as_with_id_and_metadata_for_handoff(
@@ -2906,7 +3865,7 @@ impl V2NorthboundMcp {
         }
         .map_err(hub_error_to_mcp)?;
         let mut wait = Box::pin(pending.wait());
-        let result = tokio::select! {
+        let mut result = tokio::select! {
             result = &mut wait => result.map(|result| result.result).map_err(hub_error_to_mcp),
             _ = context.ct.cancelled() => {
                 let cancellation = self.hub.cancel_as(owner, operation_id).await;
@@ -2922,6 +3881,18 @@ impl V2NorthboundMcp {
             }
         }?;
 
+        // A mixed-version Agent may return an older aggregate-only status.
+        // Apply the same contract before Hub-side reporting or public projection.
+        if let Some(contract) = verification_contract
+            && !matches!(result, DeviceResult::Error { .. })
+            && !contract.normalize(&mut result)
+        {
+            return Err(McpError::internal_error(
+                "Verification result violates command contract",
+                None,
+            ));
+        }
+
         if let Some(admission) = handoff
             && admission.verification.is_some()
             && !admission.verification_local_to_agent
@@ -2929,7 +3900,7 @@ impl V2NorthboundMcp {
             self.handoff_coordinator
                 .as_ref()
                 .ok_or_else(|| McpError::internal_error("Handoff coordinator disappeared", None))?
-                .report_verification(admission, &result)
+                .report_verification(admission, &result, verification_contract)
                 .await
                 .map_err(|_| {
                     McpError::invalid_request(
@@ -3003,6 +3974,9 @@ impl ServerHandler for V2NorthboundMcp {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        let _latency = crate::v2_observability::StageTimer::start(
+            crate::v2_observability::LatencyStage::NorthboundHandler,
+        );
         let auth = Self::auth_context(&context)?;
         let mut arguments = request.arguments;
         if request.name.as_ref() == TOOL_OPEN_INTERACTION_CONTEXT {
@@ -3042,6 +4016,25 @@ impl ServerHandler for V2NorthboundMcp {
             capability,
             context.client_info(),
         );
+
+        if request.name.as_ref() == TOOL_INSPECT_WINDOW
+            && arguments.as_ref().and_then(|args| args.get("open_context"))
+                == Some(&Value::Bool(true))
+        {
+            let args: InspectWindowArgs = parse_arguments(arguments)?;
+            args.validate()?;
+            return self
+                .inspect_with_new_context(
+                    &auth.principal,
+                    args,
+                    NorthboundOperationCall {
+                        operation_id,
+                        audit,
+                    },
+                    &context,
+                )
+                .await;
+        }
 
         if matches!(
             request.name.as_ref(),
@@ -3498,6 +4491,20 @@ impl ServerHandler for V2NorthboundMcp {
                 .await;
         }
 
+        let post_verify = if matches!(request.name.as_ref(), TOOL_CLICK | TOOL_TYPE_TEXT) {
+            arguments
+                .as_mut()
+                .and_then(|args| args.remove("post_verify"))
+                .map(|value| {
+                    serde_json::from_value::<PostVerifyArgs>(value).map_err(|_| {
+                        McpError::invalid_params("Invalid post_verify arguments", None)
+                    })
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        let mut delta_request = None;
         let mut recovery_target_override: Option<OperationRecoveryTarget> = None;
         let command_result: Result<DeviceCommand, McpError> = (|| match request.name.as_ref() {
             TOOL_LIST_APPS => Ok(DeviceCommand::ListApplications),
@@ -3763,53 +4770,19 @@ impl ServerHandler for V2NorthboundMcp {
                 })
             }
             TOOL_INSPECT_WINDOW => {
-                let args: InspectWindowArgs = parse_arguments(arguments)?;
-                validate_window_args(args.process_id, args.window_id)?;
-                if args
-                    .query
-                    .as_ref()
-                    .is_some_and(|query| query.len() > MAX_UI_QUERY_BYTES)
-                    || args.max_elements == 0
-                    || (args.max_elements as usize) > MAX_UI_ELEMENTS
-                    || args.max_depth == 0
-                    || args.max_depth > 64
-                {
-                    return Err(McpError::invalid_params(
-                        "Invalid window inspection bounds",
-                        None,
-                    ));
-                }
-                if let Some(context_id) = args.context_id {
-                    Ok(DeviceCommand::InspectWindowContextual {
-                        context_id,
-                        process_id: args.process_id,
-                        window_id: args.window_id,
-                        query: args.query,
-                        max_elements: args.max_elements,
-                        max_depth: args.max_depth,
-                        include_screenshot: args.include_screenshot,
-                    })
-                } else {
-                    Ok(DeviceCommand::InspectWindow {
-                        process_id: args.process_id,
-                        window_id: args.window_id,
-                        query: args.query,
-                        max_elements: args.max_elements,
-                        max_depth: args.max_depth,
-                        include_screenshot: args.include_screenshot,
-                    })
-                }
+                let mut args: InspectWindowArgs = parse_arguments(arguments)?;
+                args.validate()?;
+                delta_request = args.take_delta_request();
+                Ok(args.into_command())
             }
             TOOL_VERIFY_UI_STATE => {
                 let args: VerifyUiStateArgs = parse_arguments(arguments)?;
                 validate_window_args(args.process_id, args.window_id)?;
-                validate_ui_predicates(&args.expect)?;
-                if args.timeout_ms > 10_000 || !(1..=5).contains(&args.stable_samples) {
-                    return Err(McpError::invalid_params(
-                        "Invalid UI verification bounds",
-                        None,
-                    ));
-                }
+                validate_ui_verification_bounds(
+                    &args.expect,
+                    args.timeout_ms,
+                    args.stable_samples,
+                )?;
                 if let Some(context_id) = args.context_id {
                     Ok(DeviceCommand::VerifyUiStateContextual {
                         context_id,
@@ -4025,17 +4998,45 @@ impl ServerHandler for V2NorthboundMcp {
             _ => Err(McpError::invalid_params("Unknown V2 Hub tool", None)),
         })();
         let command = command_result?;
-        let (command, interaction_binding) = self
+        let PreparedContextualCommand {
+            command,
+            binding: interaction_binding,
+            native_ref,
+        } = self
             .prepare_contextual_command(&auth.principal, command)
             .await?;
-        let publicize_snapshot = matches!(command, DeviceCommand::InspectWindowContextual { .. });
+        let snapshot_target = match &command {
+            DeviceCommand::InspectWindowContextual {
+                process_id,
+                window_id,
+                ..
+            } => Some((*process_id, *window_id)),
+            _ => None,
+        };
         let expand_context_id = match &command {
             DeviceCommand::ExpandInteractionScope { context_id, .. } => Some(context_id.clone()),
             _ => None,
         };
 
-        let authorized =
+        let mut authorized =
             self.authorize_final_command(&auth.principal, command, recovery_target_override)?;
+        authorized.native_ref = native_ref;
+        if let Some(post_verify) = post_verify {
+            return self
+                .action_with_post_verification(
+                    &auth.principal,
+                    authorized,
+                    interaction_binding.as_ref(),
+                    post_verify,
+                    NorthboundOperationCall {
+                        operation_id,
+                        audit,
+                    },
+                    &context,
+                )
+                .await;
+        }
+        let inspection_id = snapshot_target.map(|_| operation_id.clone());
         let public_operation_id = recoverable_effectful_call.then(|| operation_id.clone());
         let mut result = match self
             .execute_command(
@@ -4060,39 +5061,79 @@ impl ServerHandler for V2NorthboundMcp {
                 return Ok(execution_error_response(error));
             }
         };
-        if publicize_snapshot {
+        if let Some(target) = snapshot_target {
             let binding = interaction_binding.as_ref().ok_or_else(|| {
                 McpError::internal_error("Contextual snapshot lost its interaction binding", None)
             })?;
-            result = self.publicize_window_snapshot(binding, result).await?;
+            let (snapshot, _, compact) = self
+                .publicize_window_snapshot(
+                    &auth.principal,
+                    binding,
+                    target,
+                    result,
+                    delta_request,
+                    inspection_id.as_deref().expect("contextual inspection id"),
+                )
+                .await?;
+            if let Some(compact) = compact {
+                return Ok(
+                    CallToolResult::success(vec![ContentBlock::text(compact.to_string())]).into(),
+                );
+            }
+            result = snapshot;
         }
-        if let Some(context_id) = expand_context_id {
+        if let Some(context_id) = expand_context_id
+            && matches!(result, DeviceResult::InteractionScopeExpanded)
+        {
             let binding = interaction_binding.as_ref().ok_or_else(|| {
                 McpError::internal_error("Scope expansion lost its interaction binding", None)
             })?;
             let id = InteractionContextId::parse(&context_id).map_err(|_| {
                 McpError::invalid_request("Interaction context became invalid", None)
             })?;
-            let now_ms = unix_time_ms()
-                .map_err(|_| McpError::internal_error("System clock unavailable", None))?;
-            self.interactions
-                .lock()
-                .await
-                .contexts
-                .expand_to_desktop_after_authorization(
-                    &id,
-                    &auth.principal,
-                    self.hub.device_id(),
-                    binding.device_generation,
-                    binding.capability_revision,
-                    now_ms,
-                )
-                .map_err(|_| {
-                    McpError::invalid_request(
-                        "Interaction context expired or changed during scope expansion",
-                        None,
+            self.with_live_interactions(|state, generation, capabilities, now_ms| {
+                if generation != binding.device_generation
+                    || capabilities.revision != binding.capability_revision
+                    || !state.expanding_scope.contains(&id)
+                    || state
+                        .contexts
+                        .validate(
+                            &id,
+                            &auth.principal,
+                            self.hub.device_id(),
+                            generation,
+                            capabilities.revision,
+                            now_ms,
+                        )
+                        .map_err(|_| stale_context_error())?
+                        .scope
+                        != binding.scope
+                {
+                    return Err(stale_context_error());
+                }
+                state
+                    .contexts
+                    .expand_to_desktop_after_authorization(
+                        &id,
+                        &auth.principal,
+                        self.hub.device_id(),
+                        generation,
+                        capabilities.revision,
+                        now_ms,
                     )
-                })?;
+                    .map_err(|_| stale_context_error())?;
+                state.forget_context_metadata(&id);
+                state.refs.invalidate_window_refs(&id);
+                Ok(())
+            })
+            .await
+            .map_err(|error| {
+                if let Some(operation_id) = public_operation_id.as_deref() {
+                    mcp_error_with_operation_id(error, operation_id)
+                } else {
+                    error
+                }
+            })?;
         }
         match result {
             DeviceResult::Screenshot {
@@ -4124,36 +5165,8 @@ impl ServerHandler for V2NorthboundMcp {
                 ])
                 .into())
             }
-            DeviceResult::WindowSnapshot {
-                snapshot_ref,
-                process_id,
-                window_id,
-                elements,
-                elements_complete,
-                screenshot,
-            } => {
-                let screenshot_metadata = screenshot.as_ref().map(|image| {
-                    json!({
-                        "mime_type": image.mime_type,
-                        "width_pixels": image.width_pixels,
-                        "height_pixels": image.height_pixels,
-                    })
-                });
-                let metadata = json!({
-                    "type": "window_snapshot",
-                    "snapshot_ref": snapshot_ref,
-                    "process_id": process_id,
-                    "window_id": window_id,
-                    "elements": elements,
-                    "elements_complete": elements_complete,
-                    "screenshot": screenshot_metadata,
-                });
-                let mut content = Vec::new();
-                if let Some(image) = screenshot {
-                    content.push(ContentBlock::image(image.data_base64, image.mime_type));
-                }
-                content.push(ContentBlock::text(metadata.to_string()));
-                Ok(CallToolResult::success(content).into())
+            snapshot @ DeviceResult::WindowSnapshot { .. } => {
+                window_snapshot_response(snapshot, None)
             }
             DeviceResult::UiStateVerification {
                 status,
@@ -4199,6 +5212,87 @@ impl ServerHandler for V2NorthboundMcp {
     }
 }
 
+/// Only normalized, already-authorized snapshots enter this projection.
+/// The opt-in contextual form adds metadata; the legacy result is unchanged.
+fn window_delta_digests(
+    key: &ring::hmac::Key,
+    elements: &[crate::v2_m0::UiElement],
+) -> Result<WindowDeltaElements, McpError> {
+    let positions: BTreeMap<_, _> = elements
+        .iter()
+        .enumerate()
+        .map(|(index, element)| (element.element_ref.as_str(), index))
+        .collect();
+    let mut digests = Vec::with_capacity(elements.len());
+    let mut parents = Vec::with_capacity(elements.len());
+    for element in elements {
+        let parent = element
+            .parent_ref
+            .as_deref()
+            .and_then(|raw| positions.get(raw).copied());
+        let mut canonical = element.clone();
+        canonical.element_ref.clear();
+        canonical.parent_ref = None;
+        let bytes = serde_json::to_vec(&(canonical, parent))
+            .map_err(|_| McpError::internal_error("Compact snapshot serialization failed", None))?;
+        let digest: [u8; 32] = ring::hmac::sign(key, &bytes)
+            .as_ref()
+            .try_into()
+            .expect("SHA256 HMAC has fixed 32-byte length");
+        digests.push(digest);
+        parents.push(parent);
+    }
+    Ok(WindowDeltaElements {
+        digests,
+        parent_indices: parents,
+    })
+}
+
+fn window_snapshot_response(
+    result: DeviceResult,
+    new_context: Option<&InteractionContextBinding>,
+) -> Result<CallToolResponse, McpError> {
+    let DeviceResult::WindowSnapshot {
+        snapshot_ref,
+        process_id,
+        window_id,
+        elements,
+        elements_complete,
+        screenshot,
+    } = result
+    else {
+        return Err(McpError::internal_error("Expected a window snapshot", None));
+    };
+    let screenshot_metadata = screenshot.as_ref().map(|image| {
+        json!({
+            "mime_type": image.mime_type,
+            "width_pixels": image.width_pixels,
+            "height_pixels": image.height_pixels,
+        })
+    });
+    let mut metadata = json!({
+        "type": "window_snapshot",
+        "snapshot_ref": snapshot_ref,
+        "process_id": process_id,
+        "window_id": window_id,
+        "elements": elements,
+        "elements_complete": elements_complete,
+        "screenshot": screenshot_metadata,
+    });
+    if let Some(binding) = new_context {
+        metadata["context_id"] = json!(binding.id.as_str());
+        metadata["scope"] = json!("window_scoped");
+        metadata["device_generation"] = json!(binding.device_generation);
+        metadata["capability_revision"] = json!(binding.capability_revision);
+    }
+    let mut content = Vec::new();
+    if let Some(image) = screenshot {
+        content.push(ContentBlock::image(image.data_base64, image.mime_type));
+    }
+    content.push(ContentBlock::text(metadata.to_string()));
+    Ok(CallToolResult::success(content).into())
+}
+
 fn capability_is_live(
     advertisement: Option<&CapabilityAdvertisement>,
     capability: DeviceCapability,
@@ -4206,44 +5300,43 @@ fn capability_is_live(
     advertisement.is_some_and(|advertisement| advertisement.supports(capability))
 }
 
-fn command_scoped_ui_element_ref_mut(command: &mut DeviceCommand) -> Option<&mut String> {
+fn command_scoped_ui_element_ref_mut(
+    command: &mut DeviceCommand,
+) -> Option<((u32, u64), &mut String)> {
     match command {
         DeviceCommand::PointerClickAdvanced {
-            target: PointerTarget::Element { element_ref, .. },
+            target:
+                PointerTarget::Element {
+                    process_id,
+                    window_id,
+                    element_ref,
+                },
             ..
         }
         | DeviceCommand::TypeTextAdvanced {
-            target: InputTarget::Element { element_ref, .. },
+            target:
+                InputTarget::Element {
+                    process_id,
+                    window_id,
+                    element_ref,
+                },
             ..
         }
         | DeviceCommand::KeyboardInput {
-            target: InputTarget::Element { element_ref, .. },
+            target:
+                InputTarget::Element {
+                    process_id,
+                    window_id,
+                    element_ref,
+                },
             ..
         }
-        | DeviceCommand::SetUiValue { element_ref, .. } => Some(element_ref),
-        _ => None,
-    }
-}
-
-fn command_interaction_context_id(command: &DeviceCommand) -> Option<&str> {
-    match command {
-        DeviceCommand::ScreenshotContextual { context_id }
-        | DeviceCommand::InspectWindowContextual { context_id, .. }
-        | DeviceCommand::VerifyUiStateContextual { context_id, .. }
-        | DeviceCommand::MovePointer { context_id, .. }
-        | DeviceCommand::SetUiValue { context_id, .. }
-        | DeviceCommand::ExpandInteractionScope { context_id, .. } => Some(context_id.as_str()),
-        DeviceCommand::PointerClickAdvanced { context_id, .. }
-        | DeviceCommand::PointerDragAdvanced { context_id, .. }
-        | DeviceCommand::TypeTextAdvanced { context_id, .. }
-        | DeviceCommand::SetWindowFrame { context_id, .. }
-        | DeviceCommand::InvokeMenu { context_id, .. }
-        | DeviceCommand::KeyboardInput { context_id, .. }
-        | DeviceCommand::Scroll { context_id, .. }
-        | DeviceCommand::ClipboardRead { context_id, .. }
-        | DeviceCommand::ClipboardWrite { context_id, .. }
-        | DeviceCommand::PointerPosition { context_id }
-        | DeviceCommand::CaptureRegion { context_id, .. } => context_id.as_deref(),
+        | DeviceCommand::SetUiValue {
+            process_id,
+            window_id,
+            element_ref,
+            ..
+        } => Some(((*process_id, *window_id), element_ref)),
         _ => None,
     }
 }
@@ -4593,6 +5686,20 @@ fn refusal_data(code: &'static str) -> Value {
     data
 }
 
+fn stale_native_ref_error() -> McpError {
+    semantic_refusal_error(
+        "UI element ref is stale or belongs to another context/window",
+        "ui_element_ref_stale",
+    )
+}
+
+fn stale_context_error() -> McpError {
+    semantic_refusal_error(
+        "Interaction context is invalid, stale, or expired",
+        "interaction_context_stale",
+    )
+}
+
 fn semantic_refusal_error(message: &'static str, code: &'static str) -> McpError {
     McpError::invalid_request(message, Some(refusal_data(code)))
 }
@@ -4758,18 +5865,33 @@ fn operation_cancelled_error() -> McpError {
 }
 
 fn execution_error_response(error: McpError) -> CallToolResponse {
+    CallToolResult::error(vec![ContentBlock::text(
+        execution_error_payload(error).to_string(),
+    )])
+    .into()
+}
+
+fn execution_error_payload(error: McpError) -> Value {
     let code = error
         .data
         .as_ref()
         .and_then(|value| value.get("code"))
         .and_then(Value::as_str)
-        .unwrap_or("tool_call_cancelled");
+        .unwrap_or("internal_failure");
     let mut payload = json!({
         "type": "tool_error",
         "code": code,
         "message": error.message,
         "retry_safe": false,
     });
+    if let Some(operation_id) = error
+        .data
+        .as_ref()
+        .and_then(|value| value.get("operation_id"))
+        .and_then(Value::as_str)
+    {
+        payload["operation_id"] = json!(operation_id);
+    }
     let blocking_operation_id = error
         .data
         .as_ref()
@@ -4793,7 +5915,7 @@ fn execution_error_response(error: McpError) -> CallToolResponse {
         add_confirmed_not_executed_guidance(&mut payload);
     }
     add_refusal_remediation(&mut payload, code);
-    CallToolResult::error(vec![ContentBlock::text(payload.to_string())]).into()
+    payload
 }
 
 fn tool_capability(name: &str) -> Option<DeviceCapability> {
@@ -5065,10 +6187,11 @@ fn all_tools() -> Vec<Tool> {
         .with_annotations(ToolAnnotations::new().read_only(true)),
         Tool::new(
             TOOL_CLICK,
-            "Click desktop coordinates through the enrolled computer-use backend.",
+            "Click through the enrolled computer-use backend. Optional post_verify checks bounded predicates on the same exact contextual window after a completed click; separate authorization and operation evidence, no automatic retry.",
             object_schema(
                 vec![
                     ("context_id", interaction_context_id_schema()),
+                    ("post_verify", post_verify_schema()),
                     ("x", signed_integer_schema()),
                     ("y", signed_integer_schema()),
                     ("element_ref", scoped_ref_schema()),
@@ -5110,10 +6233,11 @@ fn all_tools() -> Vec<Tool> {
         .with_annotations(ToolAnnotations::new().destructive(true).idempotent(false)),
         Tool::new(
             TOOL_TYPE_TEXT,
-            "Type text into the current foreground desktop application.",
+            "Type text through the enrolled computer-use backend. Optional post_verify checks bounded predicates on the same exact contextual window after completed input; separate authorization and operation evidence, no automatic retry.",
             object_schema(
                 vec![
                     ("context_id", interaction_context_id_schema()),
+                    ("post_verify", post_verify_schema()),
                     ("text", bounded_text_schema()),
                     ("target_kind", input_target_kind_schema()),
                     ("process_id", positive_integer_schema()),
@@ -5470,10 +6594,12 @@ fn all_tools() -> Vec<Tool> {
         .with_annotations(ToolAnnotations::new().destructive(true).idempotent(false)),
         Tool::new(
             TOOL_INSPECT_WINDOW,
-            "Inspect one exact top-level window as a bounded backend-neutral UI element snapshot, optionally with a window screenshot.",
+            "Inspect one exact top-level window as a bounded backend-neutral UI element snapshot. Set open_context=true to create a fresh window-scoped context and return its ID with usable scoped refs (omit context_id). Set include_screenshot=false for text-only inspection. Optional delta object: {} starts a compact baseline, base_snapshot_ref requests a smaller positional patch with entirely fresh refs or a full resync. No query or screenshot in delta mode.",
             object_schema(
                 vec![
                     ("context_id", interaction_context_id_schema()),
+                    ("open_context", boolean_schema()),
+                    ("delta", json!({"type":"object","properties":{"base_snapshot_ref":scoped_ref_schema()},"additionalProperties":false})),
                     ("process_id", positive_integer_schema()),
                     ("window_id", positive_integer_schema()),
                     ("query", bounded_ui_query_schema()),
@@ -6027,6 +7153,23 @@ fn ui_rect_schema() -> Value {
     })
 }
 
+fn post_verify_schema() -> Value {
+    Value::Object(
+        (*object_schema(
+            vec![
+                (
+                    "expect",
+                    bounded_array_schema(ui_predicate_schema(), 1, MAX_UI_PREDICATES as u64),
+                ),
+                ("timeout_ms", bounded_nonnegative_integer_schema(10_000)),
+                ("stable_samples", bounded_positive_integer_schema(5)),
+            ],
+            &["expect"],
+        ))
+        .clone(),
+    )
+}
+
 fn ui_predicate_schema() -> Value {
     json!({
         "oneOf": [
@@ -6138,6 +7281,9 @@ struct LaunchApplicationArgs {
 #[serde(deny_unknown_fields)]
 struct InspectWindowArgs {
     context_id: Option<String>,
+    delta: Option<WindowDeltaArgs>,
+    #[serde(default)]
+    open_context: bool,
     process_id: u32,
     window_id: u64,
     query: Option<String>,
@@ -6147,6 +7293,82 @@ struct InspectWindowArgs {
     max_depth: u32,
     #[serde(default = "default_true")]
     include_screenshot: bool,
+}
+
+impl InspectWindowArgs {
+    fn validate(&self) -> Result<(), McpError> {
+        validate_window_args(self.process_id, self.window_id)?;
+        if self.open_context && self.context_id.is_some() {
+            return Err(McpError::invalid_params(
+                "open_context and context_id are mutually exclusive",
+                None,
+            ));
+        }
+        if let Some(delta) = &self.delta {
+            if (!self.open_context && self.context_id.is_none())
+                || self.include_screenshot
+                || self.query.is_some()
+                || (self.open_context && delta.base_snapshot_ref.is_some())
+                || delta.base_snapshot_ref.as_ref().is_some_and(|value| {
+                    value.len() != 36
+                        || !value.starts_with("ref_")
+                        || !value[4..]
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                })
+            {
+                return Err(McpError::invalid_params(
+                    "delta requires a text-only unfiltered contextual inspection and a valid optional base_snapshot_ref",
+                    None,
+                ));
+            }
+        }
+        if self
+            .query
+            .as_ref()
+            .is_some_and(|query| query.len() > MAX_UI_QUERY_BYTES)
+            || self.max_elements == 0
+            || (self.max_elements as usize) > MAX_UI_ELEMENTS
+            || self.max_depth == 0
+            || self.max_depth > 64
+        {
+            return Err(McpError::invalid_params(
+                "Invalid window inspection bounds",
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    fn take_delta_request(&mut self) -> Option<WindowDeltaRequest> {
+        self.delta.take().map(|args| WindowDeltaRequest {
+            base_snapshot_ref: args.base_snapshot_ref,
+            bounds: (self.max_elements, self.max_depth),
+        })
+    }
+
+    fn into_command(self) -> DeviceCommand {
+        if let Some(context_id) = self.context_id {
+            DeviceCommand::InspectWindowContextual {
+                context_id,
+                process_id: self.process_id,
+                window_id: self.window_id,
+                query: self.query,
+                max_elements: self.max_elements,
+                max_depth: self.max_depth,
+                include_screenshot: self.include_screenshot,
+            }
+        } else {
+            DeviceCommand::InspectWindow {
+                process_id: self.process_id,
+                window_id: self.window_id,
+                query: self.query,
+                max_elements: self.max_elements,
+                max_depth: self.max_depth,
+                include_screenshot: self.include_screenshot,
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -6162,6 +7384,116 @@ struct VerifyUiStateArgs {
     stable_samples: u8,
     #[serde(default)]
     include_screenshot: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PostVerifyArgs {
+    expect: Vec<UiPredicate>,
+    #[serde(default = "default_verify_timeout_ms")]
+    timeout_ms: u64,
+    #[serde(default = "default_stable_samples")]
+    stable_samples: u8,
+}
+
+impl PostVerifyArgs {
+    fn into_command(self, action: &DeviceCommand) -> Result<DeviceCommand, McpError> {
+        validate_ui_verification_bounds(&self.expect, self.timeout_ms, self.stable_samples)?;
+        let (context_id, process_id, window_id) = match action {
+            DeviceCommand::PointerClickAdvanced {
+                context_id: Some(context_id),
+                target:
+                    PointerTarget::WindowPhysical {
+                        process_id,
+                        window_id,
+                        ..
+                    }
+                    | PointerTarget::Element {
+                        process_id,
+                        window_id,
+                        ..
+                    },
+                ..
+            }
+            | DeviceCommand::TypeTextAdvanced {
+                context_id: Some(context_id),
+                target:
+                    InputTarget::Window {
+                        process_id,
+                        window_id: Some(window_id),
+                    }
+                    | InputTarget::WindowPoint {
+                        process_id,
+                        window_id,
+                        ..
+                    }
+                    | InputTarget::Element {
+                        process_id,
+                        window_id,
+                        ..
+                    },
+                ..
+            } => (context_id.clone(), *process_id, *window_id),
+            _ => {
+                return Err(McpError::invalid_params(
+                    "post_verify requires an exact contextual window target",
+                    None,
+                ));
+            }
+        };
+        validate_window_args(process_id, window_id)?;
+        Ok(DeviceCommand::VerifyUiStateContextual {
+            context_id,
+            process_id,
+            window_id,
+            predicates: self.expect,
+            timeout_ms: self.timeout_ms,
+            stable_samples: self.stable_samples,
+            include_screenshot: false,
+        })
+    }
+}
+
+fn validate_ui_verification_bounds(
+    expect: &[UiPredicate],
+    timeout_ms: u64,
+    stable_samples: u8,
+) -> Result<(), McpError> {
+    validate_ui_predicates(expect)?;
+    if timeout_ms > 10_000 || !(1..=5).contains(&stable_samples) {
+        return Err(McpError::invalid_params(
+            "Invalid UI verification bounds",
+            None,
+        ));
+    }
+    Ok(())
+}
+
+fn post_verification_result(command: &DeviceCommand, result: DeviceResult) -> (bool, Value) {
+    use crate::v2_m0::VerificationStatus;
+    let normalized = command
+        .ui_verification_contract()
+        .and_then(|contract| contract.status(&result));
+    if let (
+        Some(status),
+        DeviceResult::UiStateVerification {
+            stable,
+            samples,
+            predicates,
+            screenshot: None,
+            ..
+        },
+    ) = (normalized, result)
+    {
+        return (
+            status == VerificationStatus::Satisfied,
+            json!({"status": status, "stable": stable, "samples": samples, "predicates": predicates}),
+        );
+    }
+    (
+        false,
+        json!({"status":"unavailable","error":{"code":"verification_result_mismatch","retry_safe":false}}),
+    )
 }
 
 fn default_max_ui_elements() -> u32 {
@@ -7989,31 +9321,30 @@ mod tests {
             process_id: 42,
             window_id: 9,
         };
-        let bind_response = service
-            .publicize_browser_result(
-                PreparedBrowserCall {
-                    binding: binding.clone(),
-                    command: bind_command,
-                    public_target_ref: None,
-                    public_tab_ref: None,
-                    public_dialog_ref: None,
+        let bind_response = V2NorthboundMcp::publicize_browser_result(
+            &mut *service.interactions.lock().await,
+            PreparedBrowserCall {
+                binding: binding.clone(),
+                command: bind_command,
+                public_target_ref: None,
+                public_tab_ref: None,
+                upload_refs: Vec::new(),
+            },
+            DeviceResult::Browser {
+                result: BrowserBackendResult::Bound {
+                    backend_target_id: "RAW_TARGET_BIND_SECRET".into(),
+                    process_id: 42,
+                    window_id: 9,
+                    tabs: vec![crate::v2_browser_runtime::BrowserBackendTab {
+                        backend_tab_id: "RAW_TAB_BIND_SECRET".into(),
+                        title: Some("Example".into()),
+                        url: Some("https://example.com".into()),
+                        active: Some(true),
+                    }],
                 },
-                DeviceResult::Browser {
-                    result: BrowserBackendResult::Bound {
-                        backend_target_id: "RAW_TARGET_BIND_SECRET".into(),
-                        process_id: 42,
-                        window_id: 9,
-                        tabs: vec![crate::v2_browser_runtime::BrowserBackendTab {
-                            backend_tab_id: "RAW_TAB_BIND_SECRET".into(),
-                            title: Some("Example".into()),
-                            url: Some("https://example.com".into()),
-                            active: Some(true),
-                        }],
-                    },
-                },
-            )
-            .await
-            .unwrap();
+            },
+        )
+        .unwrap();
         let bind_wire = match bind_response {
             CallToolResponse::Complete(result) => serde_json::to_string(&result).unwrap(),
             other => panic!("unexpected browser response: {other:?}"),
@@ -8043,48 +9374,47 @@ mod tests {
             backend_continuation: None,
             include_screenshot: false,
         };
-        let snapshot_response = service
-            .publicize_browser_result(
-                PreparedBrowserCall {
-                    binding: binding.clone(),
-                    command: inspect_command,
-                    public_target_ref: Some(target_ref),
-                    public_tab_ref: Some(tab_ref),
-                    public_dialog_ref: None,
+        let snapshot_response = V2NorthboundMcp::publicize_browser_result(
+            &mut *service.interactions.lock().await,
+            PreparedBrowserCall {
+                binding: binding.clone(),
+                command: inspect_command,
+                public_target_ref: Some(target_ref),
+                public_tab_ref: Some(tab_ref),
+                upload_refs: Vec::new(),
+            },
+            DeviceResult::Browser {
+                result: BrowserBackendResult::Snapshot {
+                    backend_snapshot_id: "RAW_SNAPSHOT_SECRET".into(),
+                    outline: "button Example".into(),
+                    action_refs: vec![BrowserBackendSemanticRef {
+                        backend_ref: "RAW_ACTION_REF_SECRET".into(),
+                        role: "button".into(),
+                        name: Some("Example".into()),
+                        value: None,
+                        states: vec![],
+                        actions: vec![BrowserAction::Click],
+                        frame: "main".into(),
+                        visibility: "visible".into(),
+                    }],
+                    content_refs: vec![BrowserBackendSemanticRef {
+                        backend_ref: "RAW_CONTENT_REF_SECRET".into(),
+                        role: "text".into(),
+                        name: Some("Content".into()),
+                        value: None,
+                        states: vec![],
+                        actions: vec![],
+                        frame: "main".into(),
+                        visibility: "visible".into(),
+                    }],
+                    complete: false,
+                    omitted: 1,
+                    backend_continuation: Some("RAW_CONTINUATION_SECRET".into()),
+                    screenshot: None,
                 },
-                DeviceResult::Browser {
-                    result: BrowserBackendResult::Snapshot {
-                        backend_snapshot_id: "RAW_SNAPSHOT_SECRET".into(),
-                        outline: "button Example".into(),
-                        action_refs: vec![BrowserBackendSemanticRef {
-                            backend_ref: "RAW_ACTION_REF_SECRET".into(),
-                            role: "button".into(),
-                            name: Some("Example".into()),
-                            value: None,
-                            states: vec![],
-                            actions: vec![BrowserAction::Click],
-                            frame: "main".into(),
-                            visibility: "visible".into(),
-                        }],
-                        content_refs: vec![BrowserBackendSemanticRef {
-                            backend_ref: "RAW_CONTENT_REF_SECRET".into(),
-                            role: "text".into(),
-                            name: Some("Content".into()),
-                            value: None,
-                            states: vec![],
-                            actions: vec![],
-                            frame: "main".into(),
-                            visibility: "visible".into(),
-                        }],
-                        complete: false,
-                        omitted: 1,
-                        backend_continuation: Some("RAW_CONTINUATION_SECRET".into()),
-                        screenshot: None,
-                    },
-                },
-            )
-            .await
-            .unwrap();
+            },
+        )
+        .unwrap();
         let snapshot_wire = match snapshot_response {
             CallToolResponse::Complete(result) => serde_json::to_string(&result).unwrap(),
             other => panic!("unexpected browser response: {other:?}"),
@@ -8097,7 +9427,10 @@ mod tests {
             "RAW_CONTENT_REF_SECRET",
             "RAW_CONTINUATION_SECRET",
         ] {
-            assert!(!snapshot_wire.contains(secret), "leaked {secret}");
+            assert!(
+                !snapshot_wire.contains(secret),
+                "backend identity leaked in snapshot"
+            );
         }
         assert!(snapshot_wire.contains("ref_"));
 
@@ -9569,6 +10902,890 @@ mod tests {
     }
 
     #[test]
+    fn browser_inbox_reuses_resolution_and_consumes_only_accepted_authority() {
+        let principal =
+            AuthenticatedClientPrincipal::new("https://auth.example", "browser").unwrap();
+        let mut state = NorthboundInteractionState::new();
+        let binding = state.contexts.open(&principal, "device", 1, 2, 1).unwrap();
+        let target = state.browser_refs.mint_target(&binding, "target").unwrap();
+        let tab = state
+            .browser_refs
+            .mint_tab(&binding, &target, "tab")
+            .unwrap();
+        let other_tab = state
+            .browser_refs
+            .mint_tab(&binding, &target, "other-tab")
+            .unwrap();
+        let other_snapshot = state
+            .browser_refs
+            .begin_snapshot(&binding, &target, &other_tab, "other-snapshot")
+            .unwrap();
+        let other_element = state
+            .browser_refs
+            .mint_action_element(
+                &binding,
+                &target,
+                &other_tab,
+                &other_snapshot,
+                "other-element",
+                &[BrowserAction::Click],
+            )
+            .unwrap();
+        let snapshot = state
+            .browser_refs
+            .begin_snapshot(&binding, &target, &tab, "snapshot")
+            .unwrap();
+        let element = state
+            .browser_refs
+            .mint_action_element(
+                &binding,
+                &target,
+                &tab,
+                &snapshot,
+                "element",
+                &[
+                    BrowserAction::Click,
+                    BrowserAction::Type,
+                    BrowserAction::Pointer,
+                    BrowserAction::Upload,
+                ],
+            )
+            .unwrap();
+        let continuation = state
+            .browser_refs
+            .mint_continuation(&binding, &target, &tab, &snapshot, "continuation")
+            .unwrap();
+        let dialog = state
+            .browser_refs
+            .mint_dialog(&binding, &target, &tab, "dialog")
+            .unwrap();
+        let file = state
+            .refs
+            .mint(&binding, ScopedRefKind::UploadFile, "file")
+            .unwrap();
+        let request = |fields: Value| {
+            let mut args =
+                json!({"context_id": binding.id.as_str(), "target_ref":target,"tab_ref":tab});
+            args.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            args.as_object().cloned()
+        };
+        let requests = [
+            (
+                TOOL_BROWSER_INSPECT,
+                request(json!({"continuation_ref":continuation,"include_screenshot":false})),
+            ),
+            (
+                TOOL_BROWSER_INSPECT,
+                request(json!({"scope_ref":element,"include_screenshot":false})),
+            ),
+            (
+                TOOL_BROWSER_CLICK,
+                request(
+                    json!({"target":{"kind":"element","element_ref":element},"input_route":"trusted"}),
+                ),
+            ),
+            (
+                TOOL_BROWSER_TYPE,
+                request(
+                    json!({"element_ref":element,"text":"fixture","mode":"insert_text","replace":true}),
+                ),
+            ),
+            (
+                TOOL_BROWSER_DIALOG,
+                request(json!({"dialog_ref":dialog,"action":"accept","delivery":"background"})),
+            ),
+            (
+                TOOL_BROWSER_POINTER,
+                request(
+                    json!({"element_ref":element,"action":"drag","destination_ref":element,"delta_x":0,"delta_y":0,"input_route":"trusted"}),
+                ),
+            ),
+            (
+                TOOL_BROWSER_UPLOAD_FILE,
+                request(json!({"element_ref":element,"file_refs":[file]})),
+            ),
+            (
+                TOOL_BROWSER_DOWNLOAD,
+                request(
+                    json!({"element_ref":element,"destination_name":"fixture.txt","max_bytes":128,"overwrite":false}),
+                ),
+            ),
+        ];
+        // Preparation and final resolution use the same function. Repeated
+        // preparation (e.g. denied auth or Busy) cannot consume authority.
+        for (tool, args) in &requests {
+            let first =
+                V2NorthboundMcp::resolve_browser_call(&state, binding.clone(), tool, args.clone())
+                    .unwrap();
+            let second =
+                V2NorthboundMcp::resolve_browser_call(&state, binding.clone(), tool, args.clone())
+                    .unwrap();
+            assert_eq!(first.command, second.command);
+        }
+        assert_eq!(
+            state
+                .refs
+                .resolve(&file, &binding, ScopedRefKind::UploadFile),
+            Ok("file")
+        );
+        let (tool, args) = &requests[6];
+        let upload =
+            V2NorthboundMcp::resolve_browser_call(&state, binding.clone(), tool, args.clone())
+                .unwrap();
+        state.record_browser_inbox(upload, "upload-accepted");
+        assert!(
+            state
+                .refs
+                .resolve(&file, &binding, ScopedRefKind::UploadFile)
+                .is_err()
+        );
+        for (tool, args) in &requests {
+            assert!(
+                V2NorthboundMcp::resolve_browser_call(&state, binding.clone(), tool, args.clone())
+                    .is_err(),
+                "{tool} reused retired authority"
+            );
+        }
+        assert!(
+            state
+                .browser_refs
+                .resolve_action(
+                    &binding,
+                    &target,
+                    &other_tab,
+                    &other_element,
+                    BrowserAction::Click
+                )
+                .is_ok()
+        );
+        // Late browser observations cannot publish after later accepted work.
+        let inspect_args = request(json!({"include_screenshot":false}));
+        let inspect_a = V2NorthboundMcp::resolve_browser_call(
+            &state,
+            binding.clone(),
+            TOOL_BROWSER_INSPECT,
+            inspect_args.clone(),
+        )
+        .unwrap();
+        let inspect_b = V2NorthboundMcp::resolve_browser_call(
+            &state,
+            binding.clone(),
+            TOOL_BROWSER_INSPECT,
+            inspect_args.clone(),
+        )
+        .unwrap();
+        state.record_browser_inbox(inspect_a, "inspection-a");
+        state.record_browser_inbox(inspect_b, "inspection-b");
+        let projected = V2NorthboundMcp::resolve_browser_call(
+            &state,
+            binding.clone(),
+            TOOL_BROWSER_INSPECT,
+            inspect_args,
+        )
+        .unwrap();
+        let result = DeviceResult::Browser {
+            result: BrowserBackendResult::Snapshot {
+                backend_snapshot_id: "snapshot-b".into(),
+                outline: String::new(),
+                action_refs: vec![],
+                content_refs: vec![],
+                complete: true,
+                omitted: 0,
+                backend_continuation: None,
+                screenshot: None,
+            },
+        };
+        assert!(
+            state
+                .require_browser_publication(&projected, &result, "inspection-a")
+                .is_err()
+        );
+        assert!(
+            state
+                .require_browser_publication(&projected, &result, "inspection-b")
+                .is_ok()
+        );
+        // Rebinding invalidates old tab authority and supersedes old binds.
+        let bind_args = json!({"context_id":binding.id.as_str(),"process_id":42,"window_id":9})
+            .as_object()
+            .cloned();
+        let bind = V2NorthboundMcp::resolve_browser_call(
+            &state,
+            binding.clone(),
+            TOOL_BROWSER_BIND,
+            bind_args.clone(),
+        )
+        .unwrap();
+        state.record_browser_inbox(bind, "bind-new");
+        assert!(
+            state
+                .require_browser_publication(&projected, &result, "inspection-b")
+                .is_err()
+        );
+        let bind = V2NorthboundMcp::resolve_browser_call(
+            &state,
+            binding.clone(),
+            TOOL_BROWSER_BIND,
+            bind_args,
+        )
+        .unwrap();
+        let wrong_window = DeviceResult::Browser {
+            result: BrowserBackendResult::Bound {
+                backend_target_id: "wrong".into(),
+                process_id: 42,
+                window_id: 10,
+                tabs: vec![],
+            },
+        };
+        assert!(
+            state
+                .require_browser_publication(&bind, &wrong_window, "bind-old")
+                .is_err()
+        );
+        assert!(
+            state
+                .require_browser_publication(&bind, &wrong_window, "bind-new")
+                .is_ok()
+        );
+        assert!(V2NorthboundMcp::publicize_browser_result(&mut state, bind, wrong_window).is_err());
+        assert!(state.browser_refs.is_empty());
+    }
+
+    #[test]
+    fn device_mutation_retires_native_and_browser_authority_without_dropping_carriers() {
+        let principal = AuthenticatedClientPrincipal::new("https://auth.example", "alice").unwrap();
+        let other = AuthenticatedClientPrincipal::new("https://auth.example", "bob").unwrap();
+        let mut state = NorthboundInteractionState::new();
+        let native = state.contexts.open(&principal, "device", 1, 2, 1).unwrap();
+        let browser = state.contexts.open(&other, "device", 1, 2, 1).unwrap();
+        state.record_native_inspection(&native.id, "native-observation");
+        let native_ref = state
+            .refs
+            .mint_window_batch(
+                &native,
+                (42, 9),
+                &[(ScopedRefKind::Element, "fixture-element")],
+                &[],
+            )
+            .unwrap()
+            .remove(0);
+        let target = state
+            .browser_refs
+            .mint_target(&browser, "fixture-target")
+            .unwrap();
+        let tab = state
+            .browser_refs
+            .mint_tab(&browser, &target, "fixture-tab")
+            .unwrap();
+        let other_tab = state
+            .browser_refs
+            .mint_tab(&browser, &target, "fixture-other-tab")
+            .unwrap();
+        state
+            .browser_bindings
+            .insert(browser.id.clone(), "bind".into());
+        use crate::v2_browser_refs::BrowserTabInboxKind;
+        state
+            .browser_refs
+            .record_tab_inbox(
+                &browser,
+                &target,
+                &tab,
+                "browser-observation",
+                BrowserTabInboxKind::DocumentObservation,
+            )
+            .unwrap();
+        let snapshot = state
+            .browser_refs
+            .begin_snapshot(&browser, &target, &tab, "fixture-snapshot")
+            .unwrap();
+        let element = state
+            .browser_refs
+            .mint_action_element(
+                &browser,
+                &target,
+                &tab,
+                &snapshot,
+                "fixture-action",
+                &[BrowserAction::Click],
+            )
+            .unwrap();
+        let continuation = state
+            .browser_refs
+            .mint_continuation(&browser, &target, &tab, &snapshot, "fixture-continuation")
+            .unwrap();
+        let dialog = state
+            .browser_refs
+            .mint_dialog(&browser, &target, &tab, "fixture-dialog")
+            .unwrap();
+        let other_snapshot = state
+            .browser_refs
+            .begin_snapshot(&browser, &target, &other_tab, "fixture-other-snapshot")
+            .unwrap();
+        let other_element = state
+            .browser_refs
+            .mint_action_element(
+                &browser,
+                &target,
+                &other_tab,
+                &other_snapshot,
+                "fixture-other-action",
+                &[BrowserAction::Click],
+            )
+            .unwrap();
+        let file = state
+            .refs
+            .mint(&browser, ScopedRefKind::UploadFile, "fixture-file")
+            .unwrap();
+        state.delta_baselines.insert(
+            native.id.clone(),
+            WindowDeltaBaseline {
+                target: (42, 9),
+                bounds: (20, 5),
+                complete: true,
+                digests: vec![],
+                snapshot_ref: "comparison-only".into(),
+            },
+        );
+        let proof = NativeRefProof {
+            public_ref: native_ref,
+            target: (42, 9),
+        };
+        assert!(
+            state
+                .check_native_ref(&native, &proof, "fixture-element")
+                .is_ok()
+        );
+        assert!(
+            state
+                .browser_refs
+                .resolve_action(&browser, &target, &tab, &element, BrowserAction::Click)
+                .is_ok()
+        );
+        // Device observations are invalidated at acceptance, not when a
+        // potentially ambiguous provider result returns.
+        state.retire_device_ui_observations();
+        assert!(
+            state
+                .check_native_ref(&native, &proof, "fixture-element")
+                .is_err()
+        );
+        assert!(
+            state
+                .require_latest_native_inspection(&native.id, "native-observation")
+                .is_err()
+        );
+        assert!(
+            state
+                .browser_refs
+                .require_latest_tab_inbox(&browser, &target, &tab, "browser-observation")
+                .is_err()
+        );
+        assert!(state.browser_bindings.is_empty());
+        assert!(
+            state
+                .browser_refs
+                .resolve_action(&browser, &target, &tab, &element, BrowserAction::Click)
+                .is_err()
+        );
+        assert!(
+            state
+                .browser_refs
+                .resolve_action(
+                    &browser,
+                    &target,
+                    &other_tab,
+                    &other_element,
+                    BrowserAction::Click
+                )
+                .is_err()
+        );
+        assert!(
+            state
+                .browser_refs
+                .resolve_continuation(&browser, &target, &tab, &continuation)
+                .is_err()
+        );
+        assert!(
+            state
+                .browser_refs
+                .resolve_dialog(&browser, &target, &tab, &dialog)
+                .is_err()
+        );
+        assert!(
+            state
+                .browser_refs
+                .resolve_target_tab(&browser, &target, &tab)
+                .is_ok()
+        );
+        assert!(
+            state
+                .refs
+                .resolve(&file, &browser, ScopedRefKind::UploadFile)
+                .is_ok()
+        );
+        assert!(state.delta_baselines.contains_key(&native.id));
+        assert!(state.validate_inbox_binding(&principal, &native, 2).is_ok());
+        assert!(state.validate_inbox_binding(&other, &browser, 2).is_ok());
+    }
+
+    #[test]
+    fn native_inbox_order_fences_prepared_refs_and_late_observations() {
+        let principal = AuthenticatedClientPrincipal::new("https://auth.example", "alice").unwrap();
+        let mut state = NorthboundInteractionState::new();
+        let ctx = state.contexts.open(&principal, "device", 1, 2, 1).unwrap();
+        let other = state.contexts.open(&principal, "device", 1, 2, 1).unwrap();
+        state.record_native_inspection(&ctx.id, "inspection-a");
+        let old = state
+            .refs
+            .mint_window_batch(&ctx, (1, 2), &[(ScopedRefKind::Element, "token")], &[])
+            .unwrap()
+            .remove(0);
+        let carrier = state
+            .refs
+            .mint(&ctx, ScopedRefKind::UploadFile, "upload")
+            .unwrap();
+        let proof = NativeRefProof {
+            public_ref: old,
+            target: (1, 2),
+        };
+        assert!(state.validate_inbox_binding(&principal, &ctx, 2).is_ok());
+        assert!(state.check_native_ref(&ctx, &proof, "token").is_ok());
+        assert!(state.check_native_ref(&ctx, &proof, "different").is_err());
+        state.record_native_inspection(&ctx.id, "inspection-b");
+        assert!(state.check_native_ref(&ctx, &proof, "token").is_err());
+        assert!(
+            state
+                .require_latest_native_inspection(&ctx.id, "inspection-a")
+                .is_err()
+        );
+        assert!(
+            state
+                .require_latest_native_inspection(&ctx.id, "inspection-b")
+                .is_ok()
+        );
+        assert_eq!(
+            state
+                .refs
+                .resolve(&carrier, &ctx, ScopedRefKind::UploadFile),
+            Ok("upload")
+        );
+        assert!(state.validate_inbox_binding(&principal, &other, 2).is_ok());
+        state.expanding_scope.insert(ctx.id.clone());
+        assert!(state.validate_inbox_binding(&principal, &ctx, 2).is_err());
+        assert!(
+            state
+                .require_latest_native_inspection(&ctx.id, "inspection-b")
+                .is_err()
+        );
+        let expired_at = DEFAULT_CONTEXT_IDLE_TIMEOUT_MS + 2;
+        assert!(
+            state
+                .validate_inbox_binding(&principal, &other, expired_at)
+                .is_err()
+        );
+        // Final check is non-mutating; the lifecycle owner prunes all
+        // associated metadata and refs, not just the binding.
+        assert_eq!(state.contexts.len(), 2);
+        assert_eq!(state.prune_expired(expired_at).len(), 2);
+        assert!(
+            state.native_observations.is_empty()
+                && state.expanding_scope.is_empty()
+                && state.refs.is_empty()
+        );
+    }
+
+    #[test]
+    fn context_cleanup_retains_intent_across_busy_and_lost_waiter_and_never_fakes_ack() {
+        let principal = AuthenticatedClientPrincipal::new("https://auth.example", "alice").unwrap();
+        let mut state = NorthboundInteractionState::new();
+        let context = state.contexts.open(&principal, "device", 1, 2, 1).unwrap();
+        state
+            .contexts
+            .close(&context.id, &principal, "device")
+            .unwrap();
+        state.retire_context(&context.id);
+        assert_eq!(state.retired.len(), 1);
+        state.poll_cleanup_with(|_, _| Err(HubCommandError::Busy));
+        assert!(matches!(
+            state.retired[&context.id].cleanup,
+            ContextCleanupState::Pending
+        ));
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        state.poll_cleanup_with(|_, _| Ok((1, receiver.clone())));
+        drop(receiver);
+        state.poll_cleanup_with(|_, _| panic!("must not resubmit"));
+        sender.send(Some(Err(HubCommandError::Busy))).unwrap();
+        state.poll_cleanup_with(|_, _| panic!("must not submit while harvesting"));
+        assert!(matches!(
+            state.retired[&context.id].cleanup,
+            ContextCleanupState::Pending
+        ));
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        state.poll_cleanup_with(|_, _| Ok((1, receiver.clone())));
+        sender.send(Some(Ok(true))).unwrap();
+        drop(sender);
+        state.poll_cleanup_with(|_, _| panic!("must not resubmit confirmed cleanup"));
+        assert!(state.retired.is_empty());
+
+        let lost = state.contexts.open(&principal, "device", 1, 2, 1).unwrap();
+        state
+            .contexts
+            .close(&lost.id, &principal, "device")
+            .unwrap();
+        state.retire_context(&lost.id);
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        state.poll_cleanup_with(|_, _| Ok((1, receiver.clone())));
+        drop(sender);
+        state.poll_cleanup_with(|_, _| panic!("must not replay unknown delivery"));
+        assert!(matches!(
+            state.retired[&lost.id].cleanup,
+            ContextCleanupState::Unconfirmed { generation: 1 }
+        ));
+        state.poll_cleanup_with(|id, after| {
+            assert_eq!(id, &lost.id);
+            assert_eq!(after, Some(1));
+            Err(HubCommandError::SessionSuperseded)
+        });
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        state.poll_cleanup_with(|id, after| {
+            assert_eq!(id, &lost.id);
+            assert_eq!(after, Some(1));
+            Ok((2, receiver.clone()))
+        });
+        sender.send(Some(Ok(false))).unwrap();
+        state.poll_cleanup_with(|_, _| panic!("must harvest before retry"));
+        assert!(matches!(
+            state.retired[&lost.id].cleanup,
+            ContextCleanupState::Unconfirmed { generation: 2 }
+        ));
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        state.poll_cleanup_with(|id, after| {
+            assert_eq!(id, &lost.id);
+            assert_eq!(after, Some(2));
+            Ok((3, receiver.clone()))
+        });
+        sender.send(Some(Ok(true))).unwrap();
+        state.poll_cleanup_with(|_, _| panic!("must not replay confirmed cleanup"));
+        assert!(state.retired.is_empty());
+        for index in 0..MAX_TRACKED_INTERACTION_CONTEXTS {
+            let id = InteractionContextId::parse(&format!("ctx_{index:032x}")).unwrap();
+            state.retire_context(&id);
+        }
+        assert!(!state.has_context_capacity());
+        assert_eq!(state.retired.len(), MAX_TRACKED_INTERACTION_CONTEXTS);
+        // Saturation must not discard unconfirmed obligations; capacity is
+        // recovered only after positive ACKs, even if all callers are gone.
+        state.poll_cleanup_with(|_, _| Err(HubCommandError::Busy));
+        assert!(!state.has_context_capacity());
+        let mut senders = Vec::new();
+        state.poll_cleanup_with(|_, _| {
+            let (sender, receiver) = tokio::sync::watch::channel(None);
+            senders.push(sender);
+            Ok((4, receiver))
+        });
+        assert!(!state.has_context_capacity());
+        assert_eq!(senders.len(), MAX_TRACKED_INTERACTION_CONTEXTS);
+        for sender in senders {
+            sender.send(Some(Ok(true))).unwrap();
+        }
+        state.poll_cleanup_with(|_, _| panic!("confirmed cleanup must not replay"));
+        assert!(state.retired.is_empty());
+        assert!(state.has_context_capacity());
+    }
+
+    #[tokio::test]
+    async fn dropped_close_before_insertion_and_idle_expiry_retain_cleanup_without_client() {
+        use crate::{
+            v2_m0::{DeviceIdentity, GrantAuthority},
+            v2_m0_transport::HubIdentity,
+            v2_m1_hub::{HubProvisionedMaterial, HubServiceConfig, SingleDeviceHub},
+        };
+        let state_dir = temp_state_dir("offline-context-cleanup");
+        let device_identity = DeviceIdentity::generate();
+        let (_hub, handle) = SingleDeviceHub::new(
+            HubServiceConfig {
+                state_dir: state_dir.clone(),
+                heartbeat_timeout: Duration::from_secs(5),
+                max_agent_session_lifetime: Duration::from_secs(3600),
+                agent_session_reauth_drain: Duration::from_secs(30),
+                checkpoint_generation_rollover_bytes: 512 * 1024,
+                max_queued_per_device: 1,
+                max_agent_sessions: 2,
+                max_agent_session_starts_per_minute: 30,
+            },
+            HubProvisionedMaterial {
+                hub_identity: HubIdentity::generate(),
+                grant_signer: GrantAuthority::generate().into(),
+                device_verifier: device_identity.verifying_key(),
+                device_rotation: None,
+            },
+        )
+        .unwrap();
+        let device_id = handle.device_id().to_owned();
+        let service = V2NorthboundMcp::new(handle, ClientAuthorizationPolicy::default());
+        let principal = AuthenticatedClientPrincipal::new("https://auth.example", "alice").unwrap();
+        let (closing, expired) = {
+            let mut state = service.interactions.lock().await;
+            let now = unix_time_ms().unwrap();
+            let expired = state
+                .contexts
+                .open(
+                    &principal,
+                    &device_id,
+                    1,
+                    2,
+                    now - DEFAULT_CONTEXT_IDLE_TIMEOUT_MS - 1,
+                )
+                .unwrap();
+            // Keep the expiry case until the maintenance loop sees it.
+            // Opening at the earlier time avoids implicit pruning in open().
+            let closing = state
+                .contexts
+                .open(
+                    &principal,
+                    &device_id,
+                    1,
+                    2,
+                    now - DEFAULT_CONTEXT_IDLE_TIMEOUT_MS - 1,
+                )
+                .unwrap();
+            state
+                .contexts
+                .validate_and_touch(
+                    &closing.id,
+                    &principal,
+                    &device_id,
+                    1,
+                    2,
+                    now - DEFAULT_CONTEXT_IDLE_TIMEOUT_MS / 2,
+                )
+                .unwrap();
+            service.ensure_context_maintenance(&mut state);
+            (closing.id, expired.id)
+        };
+        let task = {
+            let service = service.clone();
+            let principal = principal.clone();
+            let closing = closing.clone();
+            tokio::spawn(async move {
+                service
+                    .close_interaction_context(&principal, closing.as_str())
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if service
+                    .interactions
+                    .lock()
+                    .await
+                    .retired
+                    .contains_key(&closing)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // No live Agent means no control can have been inserted. Abort the
+        // actual close future after local retirement and before insertion.
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if service
+                    .interactions
+                    .lock()
+                    .await
+                    .retired
+                    .contains_key(&expired)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        {
+            let mut state = service.interactions.lock().await;
+            assert!(state.contexts.is_empty());
+            assert_eq!(state.retired.len(), 2);
+            assert!(
+                state
+                    .retired
+                    .values()
+                    .all(|r| matches!(r.cleanup, ContextCleanupState::Pending))
+            );
+            // Positive completion is the only removal condition. Inject the
+            // existing watch outcome to verify worker shutdown when empty.
+            let mut senders = Vec::new();
+            state.poll_cleanup_with(|_, _| {
+                let (sender, receiver) = tokio::sync::watch::channel(None);
+                senders.push(sender);
+                Ok((2, receiver))
+            });
+            assert_eq!(senders.len(), 2);
+            for sender in senders {
+                sender.send(Some(Ok(true))).unwrap();
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let state = service.interactions.lock().await;
+                if !state.maintenance_running {
+                    assert!(state.retired.is_empty());
+                    break;
+                }
+                drop(state);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(service);
+        drop(_hub);
+        let _ = std::fs::remove_dir_all(state_dir);
+    }
+
+    #[test]
+    fn expected_binding_rejects_closed_expanded_and_superseded_contexts() {
+        let principal = AuthenticatedClientPrincipal::new("https://auth.example", "alice").unwrap();
+        let mut state = NorthboundInteractionState::new();
+        let first = state.contexts.open(&principal, "device", 1, 2, 1).unwrap();
+        let first_ref = state
+            .refs
+            .mint_window_batch(&first, (1, 2), &[(ScopedRefKind::Element, "first")], &[])
+            .unwrap()
+            .remove(0);
+        assert!(
+            state
+                .validate_expected_binding(&principal, &first, "device", 1, 2, 2)
+                .is_ok()
+        );
+        state
+            .contexts
+            .expand_to_desktop_after_authorization(&first.id, &principal, "device", 1, 2, 3)
+            .unwrap();
+        assert!(
+            state
+                .validate_expected_binding(&principal, &first, "device", 1, 2, 4)
+                .is_err()
+        );
+        assert_eq!(
+            state.fence_live_binding("device", 2, 3),
+            vec![first.id.clone()]
+        );
+        assert!(
+            state
+                .refs
+                .resolve_window(&first_ref, &first, ScopedRefKind::Element, (1, 2))
+                .is_err()
+        );
+        let second = state.contexts.open(&principal, "device", 2, 3, 5).unwrap();
+        assert!(
+            state
+                .validate_expected_binding(&principal, &first, "device", 2, 3, 6)
+                .is_err()
+        );
+        assert!(
+            state
+                .validate_expected_binding(&principal, &second, "device", 2, 3, 6)
+                .is_ok()
+        );
+        state
+            .contexts
+            .close(&second.id, &principal, "device")
+            .unwrap();
+        assert!(
+            state
+                .validate_expected_binding(&principal, &second, "device", 2, 3, 7)
+                .is_err()
+        );
+        assert!(state.refs.is_empty());
+    }
+
+    #[test]
+    fn unclassified_execution_error_is_not_misreported_as_cancellation() {
+        let error = execution_error_response(McpError::internal_error("fixture error", None));
+        let wire = match error {
+            CallToolResponse::Complete(result) => serde_json::to_string(&result).unwrap(),
+            other => panic!("unexpected error response: {other:?}"),
+        };
+        assert!(wire.contains("internal_failure"));
+        assert!(!wire.contains("tool_call_cancelled"));
+    }
+
+    #[test]
+    fn inspect_window_open_context_is_opt_in_and_validates_before_allocation() {
+        let parse = |value: Value| -> Result<InspectWindowArgs, McpError> {
+            parse_arguments(value.as_object().cloned())
+        };
+        let old = parse(json!({"process_id": 101, "window_id": 77})).unwrap();
+        assert!(!old.open_context);
+        assert!(old.include_screenshot);
+        old.validate().unwrap();
+        assert!(matches!(
+            old.into_command(),
+            DeviceCommand::InspectWindow { .. }
+        ));
+        let old_context = parse(json!({"process_id": 101, "window_id": 77,
+            "context_id": "ctx_0123456789abcdef0123456789abcdef"}))
+        .unwrap();
+        old_context.validate().unwrap();
+        assert!(matches!(
+            old_context.into_command(),
+            DeviceCommand::InspectWindowContextual { .. }
+        ));
+        let opt_in = parse(json!({"process_id": 101, "window_id": 77,
+            "open_context": true, "include_screenshot": false}))
+        .unwrap();
+        opt_in.validate().unwrap();
+        assert!(opt_in.open_context && !opt_in.include_screenshot);
+        for invalid in [
+            json!({"process_id": 101, "window_id": 77, "open_context": true,
+                "context_id": "ctx_0123456789abcdef0123456789abcdef"}),
+            json!({"process_id": 0, "window_id": 77, "open_context": true}),
+            json!({"process_id": 101, "window_id": 0, "open_context": true}),
+            json!({"process_id": 101, "window_id": 77, "open_context": true, "max_elements": 0}),
+            json!({"process_id": 101, "window_id": 77, "open_context": true, "max_depth": 65}),
+            json!({"process_id": 101, "window_id": 77, "delta": {}, "include_screenshot": false}),
+            json!({"process_id": 101, "window_id": 77, "open_context": true, "delta": {}}),
+            json!({"process_id": 101, "window_id": 77, "open_context": true, "delta": {}, "query":"button", "include_screenshot": false}),
+            json!({"process_id": 101, "window_id": 77, "open_context": true, "delta": {"base_snapshot_ref":"ref_0123456789abcdef0123456789abcdef"}, "include_screenshot": false}),
+            json!({"process_id": 101, "window_id": 77, "context_id":"ctx_0123456789abcdef0123456789abcdef", "delta": {"base_snapshot_ref":"ref_invalid"}, "include_screenshot": false}),
+        ] {
+            assert!(parse(invalid).unwrap().validate().is_err());
+        }
+        assert!(
+            parse(json!({"process_id": 101, "window_id": 77, "open_context": "true"})).is_err()
+        );
+
+        let tool = all_tools()
+            .into_iter()
+            .find(|tool| tool.name.as_ref() == TOOL_INSPECT_WINDOW)
+            .unwrap();
+        let schema = serde_json::to_value(&tool.input_schema).unwrap();
+        assert_eq!(schema["properties"]["open_context"]["type"], "boolean");
+        assert!(
+            !schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|field| field == "open_context")
+        );
+        assert_eq!(
+            tool_capability(TOOL_INSPECT_WINDOW),
+            Some(DeviceCapability::InspectWindow)
+        );
+    }
+
+    #[test]
     fn native_element_tool_schemas_expose_only_scoped_element_refs() {
         let tools = all_tools();
         let click = tools
@@ -9650,8 +11867,9 @@ mod tests {
         ];
         for command in &mut commands {
             assert_eq!(
-                command_scoped_ui_element_ref_mut(command).map(|value| value.as_str()),
-                Some(public_ref.as_str())
+                command_scoped_ui_element_ref_mut(command)
+                    .map(|(target, value)| (target, value.as_str())),
+                Some(((42, 7), public_ref.as_str()))
             );
         }
 

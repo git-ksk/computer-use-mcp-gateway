@@ -441,6 +441,7 @@ dependencies = [
  "libc",
  "opentelemetry",
  "opentelemetry-otlp",
+ "opentelemetry-proto",
  "opentelemetry_sdk",
  "portable-pty",
  "pretty_assertions",

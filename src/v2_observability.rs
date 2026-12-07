@@ -16,9 +16,12 @@ use crate::{
     v2_m0_transport::CancellationDisposition,
 };
 use anyhow::{Context, Result};
-use opentelemetry::{KeyValue, global, trace::TracerProvider as _};
+use opentelemetry::{KeyValue, global, metrics::Histogram, trace::TracerProvider as _};
 use opentelemetry_sdk::{Resource, metrics::SdkMeterProvider, trace::SdkTracerProvider};
-use std::time::Duration;
+use std::{
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
 pub trait SafeErrorCode {
@@ -94,6 +97,9 @@ pub fn init(service_name: &'static str) -> Result<ObservabilityGuard> {
         .try_init()
         .context("failed to initialize OpenTelemetry tracing subscriber")?;
 
+    if meter_provider.is_some() {
+        init_stage_histograms();
+    }
     Ok(ObservabilityGuard {
         tracer_provider,
         meter_provider,
@@ -144,6 +150,101 @@ pub enum BackendFailureReason {
     Timeout,
     AmbiguousOutcome,
     Reconnect,
+}
+
+/// Closed, process-local timing boundaries. These are nested measurements,
+/// not mutually exclusive stages or cross-host timestamps.
+#[repr(usize)]
+#[derive(Debug, Clone, Copy)]
+pub enum LatencyStage {
+    NorthboundHandler,
+    NorthboundExecution,
+    HubDispatch,
+    HubGrantSigning,
+    HubPersistence,
+    HubEncodeEnqueue,
+    AgentPersistence,
+    AgentComputerUse,
+    CuaCall,
+}
+
+impl LatencyStage {
+    const ALL: [Self; 9] = [
+        Self::NorthboundHandler,
+        Self::NorthboundExecution,
+        Self::HubDispatch,
+        Self::HubGrantSigning,
+        Self::HubPersistence,
+        Self::HubEncodeEnqueue,
+        Self::AgentPersistence,
+        Self::AgentComputerUse,
+        Self::CuaCall,
+    ];
+
+    const fn metric_name(self) -> &'static str {
+        match self {
+            Self::NorthboundHandler => "cumg.v2.latency.northbound_handler",
+            Self::NorthboundExecution => "cumg.v2.latency.northbound_execution",
+            Self::HubDispatch => "cumg.v2.latency.hub_dispatch",
+            Self::HubGrantSigning => "cumg.v2.latency.hub_grant_signing",
+            Self::HubPersistence => "cumg.v2.latency.hub_persistence",
+            Self::HubEncodeEnqueue => "cumg.v2.latency.hub_encode_enqueue",
+            Self::AgentPersistence => "cumg.v2.latency.agent_persistence",
+            Self::AgentComputerUse => "cumg.v2.latency.agent_computer_use",
+            Self::CuaCall => "cumg.v2.latency.cua_call",
+        }
+    }
+}
+
+// Explicit millisecond bounds cover sub-ms signing and persistence, the
+// 200ms local observation goal, and seconds-long end-to-end tails.
+const STAGE_LATENCY_BUCKETS_MS: &[f64] = &[
+    0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 50.0, 75.0, 100.0, 125.0, 150.0, 175.0, 200.0,
+    225.0, 250.0, 300.0, 400.0, 500.0, 750.0, 1000.0, 1500.0, 2000.0, 3000.0, 4000.0, 5000.0,
+    10000.0, 30000.0, 60000.0,
+];
+
+static STAGE_HISTOGRAMS: OnceLock<[Histogram<f64>; LatencyStage::ALL.len()]> = OnceLock::new();
+
+fn build_stage_histograms(
+    meter: &opentelemetry::metrics::Meter,
+) -> [Histogram<f64>; LatencyStage::ALL.len()] {
+    LatencyStage::ALL.map(|stage| {
+        meter
+            .f64_histogram(stage.metric_name())
+            .with_unit("ms")
+            .with_boundaries(STAGE_LATENCY_BUCKETS_MS.to_vec())
+            .build()
+    })
+}
+
+fn init_stage_histograms() {
+    STAGE_HISTOGRAMS
+        .get_or_init(|| build_stage_histograms(&global::meter("computer-use-mcp-gateway")));
+}
+
+/// No clock read or metric instrument creation occurs on the request path when
+/// OTLP metrics are disabled. A timer records elapsed time even on refusal/cancellation, without
+/// retaining IDs, arguments, backend payloads, or arbitrary labels.
+#[must_use]
+pub struct StageTimer(Option<(&'static Histogram<f64>, Instant)>);
+
+impl StageTimer {
+    pub fn start(stage: LatencyStage) -> Self {
+        Self(
+            STAGE_HISTOGRAMS
+                .get()
+                .map(|histograms| (&histograms[stage as usize], Instant::now())),
+        )
+    }
+}
+
+impl Drop for StageTimer {
+    fn drop(&mut self) {
+        if let Some((histogram, start)) = self.0.take() {
+            histogram.record(start.elapsed().as_secs_f64() * 1_000.0, &[]);
+        }
+    }
 }
 
 pub fn agent_session_started() {
@@ -499,6 +600,125 @@ mod tests {
             "tool",
         ] {
             assert!(!METRIC_ATTRIBUTE_KEYS.contains(&forbidden));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn latency_histograms_reach_loopback_otlp_grpc_receiver() {
+        use opentelemetry::metrics::MeterProvider as _;
+        use opentelemetry_otlp::WithExportConfig as _;
+        use opentelemetry_proto::tonic::{
+            collector::metrics::v1::{
+                ExportMetricsServiceRequest, ExportMetricsServiceResponse,
+                metrics_service_server::{MetricsService, MetricsServiceServer},
+            },
+            metrics::v1::metric::Data,
+        };
+        #[derive(Clone)]
+        struct Receiver(tokio::sync::mpsc::UnboundedSender<ExportMetricsServiceRequest>);
+        #[tonic::async_trait]
+        impl MetricsService for Receiver {
+            async fn export(
+                &self,
+                request: tonic::Request<ExportMetricsServiceRequest>,
+            ) -> Result<tonic::Response<ExportMetricsServiceResponse>, tonic::Status> {
+                self.0
+                    .send(request.into_inner())
+                    .map_err(|_| tonic::Status::unavailable("fixture stopped"))?;
+                Ok(tonic::Response::new(ExportMetricsServiceResponse::default()))
+            }
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(MetricsServiceServer::new(Receiver(tx)))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let exporter = opentelemetry_otlp::MetricExporter::builder()
+            .with_tonic()
+            .with_endpoint(format!("http://{address}"))
+            .with_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter)
+            .build();
+        let histograms = build_stage_histograms(&provider.meter("cumg-otlp-fixture"));
+        for histogram in &histograms {
+            for value in [0.05, 190.0, 200.0, 201.0, 65000.0] {
+                histogram.record(value, &[]);
+            }
+        }
+        // Flush off the async runtime worker so the gRPC exporter and receiver
+        // can make progress. No process-global metrics or deployment secrets.
+        let flush = provider.clone();
+        tokio::task::spawn_blocking(move || flush.force_flush())
+            .await
+            .unwrap()
+            .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let metrics: Vec<_> = request
+            .resource_metrics
+            .iter()
+            .flat_map(|resource| &resource.scope_metrics)
+            .flat_map(|scope| &scope.metrics)
+            .collect();
+        assert_eq!(metrics.len(), LatencyStage::ALL.len());
+        for stage in LatencyStage::ALL {
+            let metric = metrics
+                .iter()
+                .find(|metric| metric.name == stage.metric_name())
+                .unwrap();
+            assert_eq!(metric.unit, "ms");
+            let Some(Data::Histogram(histogram)) = &metric.data else {
+                panic!("expected histogram")
+            };
+            assert_eq!(histogram.data_points.len(), 1);
+            let point = &histogram.data_points[0];
+            assert!(point.attributes.is_empty());
+            assert_eq!(point.explicit_bounds, STAGE_LATENCY_BUCKETS_MS);
+            assert_eq!(point.count, 5);
+            assert_eq!(point.bucket_counts.iter().sum::<u64>(), 5);
+            assert_eq!(point.bucket_counts[0], 1);
+            assert_eq!(*point.bucket_counts.last().unwrap(), 1);
+            let goal = STAGE_LATENCY_BUCKETS_MS
+                .iter()
+                .position(|bound| *bound == 200.0)
+                .unwrap();
+            assert_eq!(point.bucket_counts[goal], 2);
+            assert_eq!(point.bucket_counts[goal + 1], 1);
+        }
+        tokio::task::spawn_blocking(move || provider.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+        server.abort();
+    }
+
+    #[test]
+    fn stage_latency_buckets_cover_acceptance_and_submillisecond_work() {
+        assert!(
+            STAGE_LATENCY_BUCKETS_MS
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
+        );
+        assert!(STAGE_LATENCY_BUCKETS_MS.contains(&200.0));
+        assert!(STAGE_LATENCY_BUCKETS_MS[0] < 1.0);
+        assert_eq!(STAGE_LATENCY_BUCKETS_MS.last(), Some(&60000.0));
+    }
+
+    #[test]
+    fn stage_metric_names_are_closed_unique_and_indexed() {
+        let mut names = std::collections::BTreeSet::new();
+        for (index, stage) in LatencyStage::ALL.into_iter().enumerate() {
+            assert_eq!(stage as usize, index);
+            assert!(stage.metric_name().starts_with("cumg.v2.latency."));
+            assert!(names.insert(stage.metric_name()));
         }
     }
 
