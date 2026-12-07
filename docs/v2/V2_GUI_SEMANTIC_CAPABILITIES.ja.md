@@ -309,8 +309,21 @@ desktop action・本番Gateway更新なし。別の隔離direct-mode Cua 0.19.3�
 256回499,888、1024回528,672、2048回532,240、2秒idle後532,256KiB。
 512回の別試験は404,832KiB。大きな初期増加と終盤鈍化は長期daemon RSSの上限や
 特定leakの証明ではない。#412でprovider互換性・memory診断を追跡。
-実機browser transfer統合（画面lock中）、process crash/TTL実時間、長期daemon RSS、
-同条件throughputは未完了。production daemon再起動・GUI操作・権限変更なし。
+追加受入では実staging brokerを子processで起動し、upload 1件・partial download 1件・
+finalized download 1件を残して強制終了（Dropなし）。新broker起動で全件・directoryを回収、
+旧upload/pending handle拒否、別sentinel保持、新generation staging成功を確認。
+小さなfixtureの起動時回収時間は2.8085ms（1観測、SLAではない）。
+隔離Cua 0.19.3 direct-modeに限りCUA_DRIVER_RS_SESSION_IDLE_TTL_SECS=3
+（既定300秒、SDK runtime.rsのsweepは30秒）で実測し、未使用labelは34.05秒後に拒否、
+別sentinelは31回のstate queryで維持。短縮TTLの実timer確認であり、既定daemon TTLや
+Agent/daemon全体crash後のprovider回収証明ではない。
+HTTP/TLS Desktop E2Eは36roundでbaseline/mixed順を交互にし、各roundは別Context観測・
+通常観測・closeを実行、warmup 4roundを除外。各16sampleの通常観測中央値134.809ms/
+最大145.327ms、close同時実行中央値140.691ms/最大154.327ms、36/36 positive ACK、
+generation変更・quarantineなし。同一candidateのmock測定であり、新旧比較や実機p95/p99ではない。
+実機browser transfer統合（画面lock中）、既定daemon TTLと全process crash後provider回収、
+長期daemon RSS、実機混合負荷の同条件throughputは未完了。
+production daemon再起動・GUI操作・権限変更なし。
 
 
 ## 端末内の共通観測失効

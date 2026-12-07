@@ -417,9 +417,30 @@ The 512-cycle run reached 404,832 KiB. Large startup/churn growth, then
 slower growth, is not proof of bounded long-duration daemon RSS or of a
 particular leak. No production daemon restart, GUI action or privilege
 change occurred. Follow #412 for provider-specific compatibility and
-memory diagnosis. Integrated physical browser transfer (console locked),
-process-crash/TTL duration, matched throughput and long-duration daemon
-measurement remain open.
+memory diagnosis. Additional #437 acceptance uses the real staging brokers in a child
+process, creates one upload, one partial download and one finalized
+download, then kills that child without running destructors. Fresh broker
+startup removes all three private records/directories, refuses the old
+upload/pending handles, preserves an unrelated sentinel, and accepts new
+generation staging. The measured startup reclamation was 2.8085 ms for
+these small fixture files (one observation, not a service latency bound).
+An isolated Cua 0.19.3 direct-mode process with
+CUA_DRIVER_RS_SESSION_IDLE_TTL_SECS=3 (default 300; 30-second lifecycle
+maintenance sweep in SDK runtime.rs) refused an abandoned label after
+34.05s without touching it during the wait, while a separate sentinel
+remained active through 31 state queries. This verifies the actual idle
+timer under a shortened configuration, not the default daemon TTL or
+provider cleanup after a full Agent/daemon crash.
+The HTTP/TLS Desktop E2E alternates baseline/mixed ordering in 36 rounds,
+each with a disposable context inspection, an unrelated inspection and a
+confirmed close; four warmup rounds are excluded. 16 samples each:
+baseline observation median 134.809 ms/max 145.327 ms; concurrent close
+median 140.691 ms/max 154.327 ms; 36/36 positive cleanup ACKs, no generation
+change or quarantine. These are descriptive mock-provider measurements
+on the same candidate, not a pre-change comparison or physical p95/p99.
+Integrated physical browser transfer (console locked), default daemon TTL
+and full process-crash/provider reclamation, long-duration daemon RSS,
+and matched physical mixed-workload throughput remain open.
 
 
 ### Shared device observation retirement

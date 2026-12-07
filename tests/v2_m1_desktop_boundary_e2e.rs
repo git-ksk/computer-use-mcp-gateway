@@ -1305,6 +1305,92 @@ async fn open_context_inspect_reuses_exact_authorization_and_legacy_contract() -
     }
     assert!(handle.desktop_quarantine().await.is_none());
 
+    // Matched short mixed-workload measurement on the isolated fixture.
+    // Every round creates/inspects one disposable context and makes the
+    // same unrelated observation. Alternate baseline/mixed ordering; only
+    // the relative scheduling of the close changes. These descriptive
+    // latencies are not a physical-desktop SLA or a p99 estimate.
+    let sample_context = payload(rpc("open_interaction_context", json!({})).await?)?;
+    let sample_generation = handle
+        .current_generation()
+        .await
+        .context("mixed workload generation")?;
+    let observe_sample = || {
+        rpc(
+            "inspect_window",
+            json!({
+                "context_id":sample_context["context_id"],"process_id":101,
+                "window_id":77,"include_screenshot":false
+            }),
+        )
+    };
+    let mut baseline_us = Vec::new();
+    let mut mixed_us = Vec::new();
+    for round in 0..36 {
+        let retired = payload(rpc("open_interaction_context", json!({})).await?)?;
+        let setup = payload(
+            rpc(
+                "inspect_window",
+                json!({
+                    "context_id":retired["context_id"],"process_id":101,
+                    "window_id":77,"include_screenshot":false
+                }),
+            )
+            .await?,
+        )?;
+        assert_eq!(setup["type"], "window_snapshot");
+        let close = rpc(
+            "close_interaction_context",
+            json!({"context_id":retired["context_id"]}),
+        );
+        let measured = async {
+            let start = std::time::Instant::now();
+            let observed = payload(observe_sample().await?)?;
+            assert_eq!(observed["type"], "window_snapshot");
+            Ok::<u128, anyhow::Error>(start.elapsed().as_micros())
+        };
+        let mixed = round % 4 == 1 || round % 4 == 2;
+        let (elapsed, closed) = if mixed {
+            let (elapsed, closed) = tokio::join!(measured, close);
+            (elapsed?, payload(closed?)?)
+        } else {
+            (measured.await?, payload(close.await?)?)
+        };
+        assert_eq!(closed["backend_session_ended"], true);
+        if round >= 4 {
+            if mixed {
+                mixed_us.push(elapsed);
+            } else {
+                baseline_us.push(elapsed);
+            }
+        }
+        assert_eq!(handle.current_generation().await, Some(sample_generation));
+    }
+    let summarize = |values: &mut Vec<u128>| {
+        values.sort_unstable();
+        let median = (values[(values.len() - 1) / 2] + values[values.len() / 2]) as f64 / 2000.0;
+        let max = *values.last().unwrap() as f64 / 1000.0;
+        (median, max)
+    };
+    assert_eq!(baseline_us.len(), 16);
+    assert_eq!(mixed_us.len(), 16);
+    let (base_median, base_max) = summarize(&mut baseline_us);
+    let (mix_median, mix_max) = summarize(&mut mixed_us);
+    eprintln!(
+        "cleanup mixed workload: baseline n=16 median={base_median:.3}ms max={base_max:.3}ms; mixed n=16 median={mix_median:.3}ms max={mix_max:.3}ms; 36/36 positive cleanup ACKs"
+    );
+    assert_eq!(
+        payload(
+            rpc(
+                "close_interaction_context",
+                json!({"context_id":sample_context["context_id"]})
+            )
+            .await?
+        )?["backend_session_ended"],
+        true
+    );
+    assert!(handle.desktop_quarantine().await.is_none());
+
     // Lose the Agent stream while the exact cleanup worker is in-flight.
     // Its provider work must settle before a fresh generation is opened,
     // and the Hub must recover the lost ACK rather than assume completion.

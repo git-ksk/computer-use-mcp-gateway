@@ -1640,6 +1640,142 @@ mod tests {
         let _ = fs::remove_dir_all(state);
     }
 
+    // A real child process dies without Rust Drop. Reopen the actual brokers
+    // against its private state directory; never touch a live Agent directory.
+    #[cfg(unix)]
+    #[test]
+    fn abrupt_process_exit_leaves_no_reusable_staging_after_startup() {
+        use std::{
+            process::{Child, Command, Stdio},
+            time::{Duration, Instant},
+        };
+
+        const CHILD_ROOT: &str = "CUMG_TEST_CRASH_STAGING_ROOT";
+        if let Some(state) = std::env::var_os(CHILD_ROOT).map(PathBuf::from) {
+            let upload = BrowserUploadStagingBroker::new(&state).unwrap();
+            let download = BrowserDownloadStagingBroker::new(&state).unwrap();
+            let staged = upload
+                .stage(CONTEXT, 4, 9, "upload.bin", "YWJj", 3)
+                .unwrap();
+            let pending = download
+                .prepare(CONTEXT, 4, 9, "pending.bin", 16, false)
+                .unwrap();
+            fs::write(
+                Path::new(pending.canonical_root()).join("partial"),
+                b"partial",
+            )
+            .unwrap();
+            let completed = download
+                .prepare(CONTEXT, 4, 9, "completed.bin", 16, false)
+                .unwrap();
+            fs::write(
+                Path::new(completed.canonical_root()).join("fixture"),
+                b"abc",
+            )
+            .unwrap();
+            download
+                .finalize(completed.operation_handle(), CONTEXT, 4, 9, "fixture", 3)
+                .unwrap();
+            // Atomic readiness marker follows all staged writes. Child blocks
+            // with both brokers alive; the parent sends SIGKILL.
+            fs::write(
+                state.join("ready.tmp"),
+                format!("{}\n{}", staged.handle, pending.operation_handle()),
+            )
+            .unwrap();
+            fs::rename(state.join("ready.tmp"), state.join("ready")).unwrap();
+            // Bound the helper even if the parent/CI runner disappears.
+            std::thread::sleep(Duration::from_secs(30));
+            panic!("crash-staging parent did not terminate fixture");
+        }
+
+        struct Fixture {
+            state: PathBuf,
+            child: Child,
+        }
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                let _ = fs::remove_dir_all(&self.state);
+            }
+        }
+        let state = root();
+        fs::create_dir_all(&state).unwrap();
+        harden_directory_permissions(&state).unwrap();
+        fs::write(state.join("unrelated"), b"keep").unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "v2_browser_staging::tests::abrupt_process_exit_leaves_no_reusable_staging_after_startup", "--nocapture"])
+            .env(CHILD_ROOT, &state)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn().unwrap();
+        let mut fixture = Fixture {
+            state: state.clone(),
+            child,
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !state.join("ready").exists() {
+            assert!(
+                fixture.child.try_wait().unwrap().is_none(),
+                "child exited before staging"
+            );
+            assert!(Instant::now() < deadline, "child staging timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let handles = fs::read_to_string(state.join("ready")).unwrap();
+        let (old_upload, old_pending) = handles.split_once('\n').unwrap();
+        fixture.child.kill().unwrap();
+        assert!(!fixture.child.wait().unwrap().success());
+        assert_eq!(
+            fs::read_dir(state.join("browser-upload-staging"))
+                .unwrap()
+                .count(),
+            1
+        );
+        assert_eq!(
+            fs::read_dir(state.join("browser-download-staging"))
+                .unwrap()
+                .count(),
+            2
+        );
+
+        let started = Instant::now();
+        let upload = BrowserUploadStagingBroker::new(&state).unwrap();
+        let download = BrowserDownloadStagingBroker::new(&state).unwrap();
+        eprintln!("crash staging startup reclamation: {:?}", started.elapsed());
+        assert_eq!(upload.len(), 0);
+        assert_eq!(download.pending_len(), 0);
+        assert_eq!(download.completed_len(), 0);
+        assert_eq!(
+            fs::read_dir(state.join("browser-upload-staging"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(
+            fs::read_dir(state.join("browser-download-staging"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert!(matches!(
+            upload.resolve(old_upload, CONTEXT, 4, 9),
+            Err(BrowserUploadStagingError::UnknownHandle)
+        ));
+        assert!(matches!(
+            download.finalize(old_pending, CONTEXT, 4, 9, "partial", 7),
+            Err(BrowserDownloadStagingError::UnknownOperation)
+        ));
+        assert_eq!(fs::read(state.join("unrelated")).unwrap(), b"keep");
+        assert!(upload.stage(CONTEXT, 5, 9, "fresh.bin", "YQ==", 1).is_ok());
+        assert!(
+            download
+                .prepare(CONTEXT, 5, 9, "fresh.bin", 1, false)
+                .is_ok()
+        );
+    }
+
     #[test]
     fn download_happy_path_is_private_bounded_and_opaque() {
         let state = root();
