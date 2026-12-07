@@ -2968,7 +2968,9 @@ impl V2NorthboundMcp {
                     complete,
                     omitted,
                     continuation_ref,
-                    screenshot_base64: screenshot.as_ref().map(|image| image.data_base64.clone()),
+                    // The image is emitted as an MCP image block below; the
+                    // metadata field has always been null on this path.
+                    screenshot_base64: None,
                     screenshot_width: screenshot.as_ref().map(|image| image.width_pixels),
                     screenshot_height: screenshot.as_ref().map(|image| image.height_pixels),
                     viewport_css_width: screenshot.as_ref().map(|image| image.viewport_css_width),
@@ -2980,7 +2982,6 @@ impl V2NorthboundMcp {
                 if let Some(image) = screenshot {
                     let mut metadata = value;
                     if let Some(object) = metadata.as_object_mut() {
-                        object.insert("screenshot_base64".into(), Value::Null);
                         object.insert("screenshot_mime_type".into(), json!(image.mime_type));
                         object.insert(
                             "pixel_to_css_scale_x_millionths".into(),
@@ -3105,23 +3106,28 @@ impl V2NorthboundMcp {
                     ..
                 },
             ) => {
-                let decoded_bytes = STANDARD.decode(data_base64.as_bytes()).map_err(|_| {
+                // Reject out-of-contract metadata and oversized encoded
+                // data before allocating a decoded copy.
+                let invalid_download = || {
                     McpError::internal_error(
                         "Browser download result violated the bounded contract",
                         None,
                     )
-                })?;
+                };
                 if destination_name != *requested_name
                     || bytes_written > *max_bytes
                     || bytes_written > MAX_BROWSER_DOWNLOAD_BYTES
                     || data_base64.len() > MAX_BROWSER_DOWNLOAD_BASE64_BYTES
-                    || u64::try_from(decoded_bytes.len()).ok() != Some(bytes_written)
                 {
-                    return Err(McpError::internal_error(
-                        "Browser download result violated the bounded contract",
-                        None,
-                    ));
+                    return Err(invalid_download());
                 }
+                let decoded_bytes = STANDARD
+                    .decode(data_base64.as_bytes())
+                    .map_err(|_| invalid_download())?;
+                if u64::try_from(decoded_bytes.len()).ok() != Some(bytes_written) {
+                    return Err(invalid_download());
+                }
+                drop(decoded_bytes);
                 let download_ref = state
                     .refs
                     .mint(
