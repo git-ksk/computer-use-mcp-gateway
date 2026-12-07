@@ -696,13 +696,11 @@ impl CuaMcpAdapter {
                 );
                 map_backend_error(error)
             })?;
-        if result.is_error == Some(true) {
+        validate_end_session_result(&result, context_id).inspect_err(|_| {
             crate::v2_observability::backend_failure(
                 crate::v2_observability::BackendFailureReason::Tool,
             );
-            return Err(M1BackendError::BackendToolError);
-        }
-        Ok(())
+        })
     }
 
     pub async fn execute_browser_upload(
@@ -1668,6 +1666,26 @@ fn structured_value(result: &CallToolResult) -> Result<Value, M1BackendError> {
     Err(M1BackendError::MalformedResponse(
         "backend returned no structured JSON result",
     ))
+}
+
+// The pinned Cua contract returns EndSessionOutput { session, active: false }.
+// A successful MCP envelope alone cannot establish backend reclamation.
+fn validate_end_session_result(
+    result: &CallToolResult,
+    expected_context: &str,
+) -> Result<(), M1BackendError> {
+    if result.is_error == Some(true) {
+        return Err(M1BackendError::BackendToolError);
+    }
+    let value = structured_value(result)?;
+    if value.get("session").and_then(Value::as_str) != Some(expected_context)
+        || value.get("active").and_then(Value::as_bool) != Some(false)
+    {
+        return Err(M1BackendError::MalformedResponse(
+            "end_session did not confirm the exact inactive session",
+        ));
+    }
+    Ok(())
 }
 
 fn normalize_result(
@@ -5508,6 +5526,39 @@ No elements found
         assert_eq!(args["session"], context);
         assert_eq!(args["reason"], "other");
         assert_eq!(args["detail"], "window routes exhausted");
+    }
+
+    #[test]
+    fn end_session_requires_exact_inactive_confirmation() {
+        let context = "ctx_0123456789abcdef0123456789abcdef";
+        let mut result = CallToolResult::success(vec![rmcp::model::ContentBlock::text("ok")]);
+        assert!(validate_end_session_result(&result, context).is_err());
+        for invalid in [
+            serde_json::json!({"session": context, "active": true}),
+            serde_json::json!({"session": "wrong", "active": false}),
+            serde_json::json!({"session": context}),
+            serde_json::json!({"session": context, "active": "false"}),
+        ] {
+            result.structured_content = Some(invalid);
+            assert!(matches!(
+                validate_end_session_result(&result, context),
+                Err(M1BackendError::MalformedResponse(_))
+            ));
+        }
+        result.structured_content = Some(serde_json::json!({"session": context, "active": false}));
+        assert!(validate_end_session_result(&result, context).is_ok());
+        result.is_error = Some(true);
+        assert!(matches!(
+            validate_end_session_result(&result, context),
+            Err(M1BackendError::BackendToolError)
+        ));
+        // Structured content takes precedence over a contradictory text fallback.
+        let mut result = CallToolResult::success(vec![rmcp::model::ContentBlock::text(
+            serde_json::json!({"session": context, "active": false}).to_string(),
+        )]);
+        assert!(validate_end_session_result(&result, context).is_ok());
+        result.structured_content = Some(serde_json::json!({"session": context, "active": true}));
+        assert!(validate_end_session_result(&result, context).is_err());
     }
 
     #[tokio::test]

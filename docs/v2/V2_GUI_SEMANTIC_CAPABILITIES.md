@@ -328,6 +328,9 @@ proven pre-dispatch capacity refusal. Lost delivery or a failed ACK
 remains unconfirmed in the original generation. A later authenticated
 generation may resubmit the exact retired context's idempotent end
 control; the Hub checks the generation fence at inbox insertion.
+The Cua adapter also requires the returned exact session identity and
+`active: false` before reporting success. Missing, malformed, active, or
+wrong-session results remain unconfirmed even if MCP reports no tool error.
 Stateful adapters must implement idempotent end without creating or
 reviving authority. The pinned Cua 0.19.3 core explicitly deduplicates
 end hooks and its end tool returns inactive for the requested label:

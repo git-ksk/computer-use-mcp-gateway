@@ -560,6 +560,8 @@ def handle_request(message: dict) -> None:
             structured = None
             if name == "clipboard_write":
                 structured = {"types": ["public.utf8-plain-text"]}
+            elif name == "end_session":
+                structured = {"session": session, "active": False}
             payload = {
                 "content": [{"type": "text", "text": "ok"}],
                 "isError": False,

@@ -252,6 +252,9 @@ Hub inbox挿入時にgenerationを確認し、別Contextの権限を復活させ
 固定Cua 0.19.3のsession.rsではend hookをdeduplicateし、
 session_tools.rsのend_sessionは指定labelのinactiveを返すことを確認済み
 （固定commit a1672e7b11951275ecfba3384264d4530185d0db）。
+Cua adapterはMCP tool errorがなくても、返却されたsessionが指定IDと一致し、
+activeがfalseの場合にのみ成功と判定する。欠落・不正・active・別sessionの
+結果は未確認として扱う。
 stateful adapterには同じ冪等なlifecycle契約を要求する。
 Agentの既存generation staging cleanupを維持し、世代変更だけで成功とはみなさず、
 署名付き成功ACKでのみ容量を解放する。semantic operationの再実行・quarantine解除は行わない。
