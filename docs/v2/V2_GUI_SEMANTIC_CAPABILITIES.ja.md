@@ -242,6 +242,17 @@ Context closeは新規northbound権限を直ちに失効させるが、cancelで
 過負荷・要求喪失・通信切断時はcleanup完了とみなさず、ACK確認時のみ
 backend_session_endedをtrueとする。semantic commandを再試行しない。
 
+終了したContextのcleanup intentは既存northbound registryで保持し、
+HTTP要求の寿命に依存させない。受付はnonblocking、明示closeのACK待ちは最大30秒。
+期限切れ処理はbackend I/Oを待たず、明示closeもregistry lock外でwatch receiverを待つ。
+後続Context操作でACKを回収し、送信前の容量拒否のみ再受付する。
+通信断・失敗ACKは未確認のまま保持し、自動再実行しない。
+active/retired Context合計128件で新規Contextを拒否する。
+process-localのfail-closed上限であり、永続化・自律的回復ではない。
+後続Context操作がなければpendingは残り得る。未確認容量の安全な回復、
+再接続時のbackend session回収は#437受入残作業。
+
+
 ## 端末内の共通観測失効
 
 Hubがprocess-localで単調増加するobservation epochを保持する。

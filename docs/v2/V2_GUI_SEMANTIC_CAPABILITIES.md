@@ -317,6 +317,23 @@ failure is not proof of backend cleanup; only the acknowledged result
 sets backend_session_ended. No semantic command is retried.
 The same context identity accessor serves admission and cleanup ordering.
 
+Retired contexts now retain cleanup intent in the existing northbound
+registry independently of the originating HTTP request. Pending control
+insertion is nonblocking; explicit close waits at most 30 seconds and
+otherwise reports backend_session_ended=false. Lazy expiry does not
+await backend I/O. A cloned watch receiver lets explicit close await
+signed acknowledgement without holding the registry lock. Subsequent
+context activity harvests the authoritative receiver and retries only
+proven pre-dispatch capacity refusal. Lost delivery or a failed ACK
+remains unconfirmed, not silently discarded or replayed. Active and
+retired contexts share a 128-entry service bound; exhaustion rejects
+new contexts. This is an in-memory, fail-closed bound, not durable or
+autonomous recovery: with no subsequent context activity pending
+requests may remain pending, and unconfirmed entries require a proven
+recovery path. Reconnect/backend-session reclamation and recovery of
+that capacity remain acceptance work (#437).
+
+
 ### Shared device observation retirement
 
 The Hub owns a process-local, monotonically advancing observation epoch.

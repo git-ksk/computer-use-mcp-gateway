@@ -1137,6 +1137,19 @@ fn log_northbound_operation_requested(
 // At most one compact inspection baseline per context; no raw UI labels,
 // values, screenshots, provider tokens or persistent state in this cache.
 const MAX_DELTA_BASELINES: usize = 128;
+// Active contexts and unreclaimed obligations share this bound. Refuse
+// new contexts rather than forget a failed cleanup.
+const MAX_TRACKED_INTERACTION_CONTEXTS: usize = 128;
+
+enum ContextCleanupState {
+    Pending,
+    Submitted(crate::v2_m1_hub::BackendCleanupReceiver),
+    Unconfirmed,
+}
+
+struct RetiredInteractionContext {
+    cleanup: ContextCleanupState,
+}
 
 type WindowElementDigest = [u8; 32];
 
@@ -1166,6 +1179,7 @@ struct WindowDeltaRequest {
 
 struct NorthboundInteractionState {
     contexts: InteractionContextManager,
+    retired: std::collections::HashMap<InteractionContextId, RetiredInteractionContext>,
     refs: ScopedBackendRefRegistry,
     browser_refs: BrowserRefRegistry,
     delta_baselines: std::collections::HashMap<InteractionContextId, WindowDeltaBaseline>,
@@ -1181,6 +1195,7 @@ impl NorthboundInteractionState {
         Self {
             contexts: InteractionContextManager::new(InteractionContextLimits::default())
                 .expect("static interaction-context limits are valid"),
+            retired: std::collections::HashMap::new(),
             refs: ScopedBackendRefRegistry::new(DEFAULT_MAX_REFS_PER_CONTEXT)
                 .expect("static scoped-ref limit is valid"),
             browser_refs: BrowserRefRegistry::new(DEFAULT_MAX_BROWSER_REFS_PER_CONTEXT)
@@ -1389,12 +1404,75 @@ impl NorthboundInteractionState {
         self.expanding_scope.remove(id);
     }
 
+    fn retire_context(&mut self, id: &InteractionContextId) {
+        self.refs.invalidate_context(id);
+        self.browser_refs.invalidate_context(id.as_str());
+        self.forget_context_metadata(id);
+        self.retired
+            .entry(id.clone())
+            .or_insert(RetiredInteractionContext {
+                cleanup: ContextCleanupState::Pending,
+            });
+    }
+
+    fn has_context_capacity(&self) -> bool {
+        self.contexts.len().saturating_add(self.retired.len()) < MAX_TRACKED_INTERACTION_CONTEXTS
+    }
+
+    // Never retry an already submitted request without proof that replay of
+    // the lifecycle operation is safe. A pre-insertion Busy/offline is
+    // different: the request has not entered the Hub inbox.
+    fn poll_cleanup(&mut self, hub: &HubHandle, coordinator: Option<&HandoffCoordinator>) {
+        self.poll_cleanup_with(|id| {
+            if let Some(coordinator) = coordinator {
+                coordinator.invalidate_context(id.as_str());
+            }
+            hub.try_end_backend_interaction_session(id.as_str().to_owned())
+        });
+    }
+
+    fn poll_cleanup_with(
+        &mut self,
+        mut submit: impl FnMut(
+            &InteractionContextId,
+        )
+            -> Result<crate::v2_m1_hub::BackendCleanupReceiver, HubCommandError>,
+    ) {
+        self.retired.retain(|id, record| {
+            match &mut record.cleanup {
+                ContextCleanupState::Pending => {
+                    if let Ok(receiver) = submit(id) {
+                        record.cleanup = ContextCleanupState::Submitted(receiver);
+                    }
+                    true
+                }
+                ContextCleanupState::Submitted(receiver) => {
+                    let outcome = match &*receiver.borrow() {
+                        Some(Ok(true)) => return false,
+                        // Hub's bounded control queue rejected before sending.
+                        Some(Err(HubCommandError::Busy)) => Some(ContextCleanupState::Pending),
+                        Some(_) => Some(ContextCleanupState::Unconfirmed),
+                        None if receiver.has_changed().is_err() => Some(ContextCleanupState::Unconfirmed),
+                        None => None,
+                    };
+                    if let Some(outcome) = outcome {
+                        if matches!(outcome, ContextCleanupState::Unconfirmed) {
+                            tracing::warn!(event = "v2_backend_session_cleanup_unconfirmed",
+                                "retaining an unconfirmed cleanup obligation without logging its identity");
+                        }
+                        record.cleanup = outcome;
+                    }
+                    true
+                }
+                ContextCleanupState::Unconfirmed => true,
+            }
+        });
+    }
+
     fn prune_expired(&mut self, now_ms: u64) -> Vec<InteractionContextId> {
         let expired = self.contexts.prune(now_ms);
         for context_id in &expired {
-            self.refs.invalidate_context(context_id);
-            self.browser_refs.invalidate_context(context_id.as_str());
-            self.forget_context_metadata(context_id);
+            self.retire_context(context_id);
         }
         expired
     }
@@ -1421,7 +1499,7 @@ impl NorthboundInteractionState {
         self.browser_refs
             .invalidate_capability_revision(device_id, revision);
         for context_id in &invalidated {
-            self.forget_context_metadata(context_id);
+            self.retire_context(context_id);
         }
         invalidated
     }
@@ -1672,26 +1750,6 @@ impl V2NorthboundMcp {
             })
     }
 
-    async fn cleanup_backend_sessions(&self, contexts: Vec<InteractionContextId>) {
-        for context_id in contexts {
-            if let Some(coordinator) = self.handoff_coordinator.as_ref() {
-                coordinator.invalidate_context(context_id.as_str());
-            }
-            if let Err(error) = self
-                .hub
-                .end_backend_interaction_session(context_id.as_str().to_owned())
-                .await
-            {
-                tracing::warn!(
-                    event = "v2_backend_session_cleanup_unavailable",
-                    outcome = "failed",
-                    error_code = error.safe_error_code(),
-                    "backend interaction-session cleanup was unavailable without logging context identity"
-                );
-            }
-        }
-    }
-
     /// Serialize the live-session read with context state transitions. Never
     /// hold the interaction lock across backend cleanup or command execution.
     /// An older request cannot apply an earlier session observation after a
@@ -1705,7 +1763,7 @@ impl V2NorthboundMcp {
             u64,
         ) -> Result<T, McpError>,
     ) -> Result<T, McpError> {
-        let (result, invalidated) = {
+        {
             let mut state = self.interactions.lock().await;
             let (generation, capabilities) = self
                 .hub
@@ -1714,20 +1772,12 @@ impl V2NorthboundMcp {
                 .ok_or_else(|| semantic_refusal_error("Agent is offline", "agent_offline"))?;
             let now_ms = unix_time_ms()
                 .map_err(|_| McpError::internal_error("System clock unavailable", None))?;
-            let mut invalidated = state.prune_expired(now_ms);
-            invalidated.extend(state.fence_live_binding(
-                self.hub.device_id(),
-                generation,
-                capabilities.revision,
-            ));
+            state.prune_expired(now_ms);
+            state.fence_live_binding(self.hub.device_id(), generation, capabilities.revision);
+            state.poll_cleanup(&self.hub, self.handoff_coordinator.as_deref());
             state.sync_observation_epoch(self.hub.observation_epoch());
-            let result = update(&mut state, generation, &capabilities, now_ms);
-            (result, invalidated)
-        };
-        // The update may fail (e.g. quota exhausted); invalidation cleanup
-        // still runs. Lifecycle cleanup never retries a semantic command.
-        self.cleanup_backend_sessions(invalidated).await;
-        result
+            update(&mut state, generation, &capabilities, now_ms)
+        }
     }
 
     async fn create_interaction_context(
@@ -1739,6 +1789,12 @@ impl V2NorthboundMcp {
                 return Err(McpError::invalid_request(
                     "No authorized live Computer Use capability is available",
                     None,
+                ));
+            }
+            if !state.has_context_capacity() {
+                return Err(semantic_refusal_error(
+                    "Interaction context capacity exhausted; unconfirmed cleanup requires recovery",
+                    "interaction_context_unavailable",
                 ));
             }
             state
@@ -1860,29 +1916,35 @@ impl V2NorthboundMcp {
                         None,
                     )
                 })?;
-            state.refs.invalidate_context(&id);
-            state.browser_refs.invalidate_context(id.as_str());
-            state.forget_context_metadata(&id);
+            state.retire_context(&id);
+            state.poll_cleanup(&self.hub, self.handoff_coordinator.as_deref());
         }
-        if let Some(coordinator) = self.handoff_coordinator.as_ref() {
-            coordinator.invalidate_context(id.as_str());
-        }
-        let backend_session_ended = match self
-            .hub
-            .end_backend_interaction_session(id.as_str().to_owned())
-            .await
-        {
-            Ok(ended) => ended,
-            Err(error) => {
-                tracing::warn!(
-                    event = "v2_backend_session_cleanup_unavailable",
-                    outcome = "failed",
-                    error_code = error.safe_error_code(),
-                    "backend interaction-session cleanup was unavailable without logging context identity"
-                );
-                false
+        // Only the explicit close waits for confirmation. Its receiver
+        // stays in the registry even if this HTTP request disappears.
+        // A bounded wait never turns an unknown cleanup into success.
+        let backend_session_ended = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let receiver = {
+                    let mut state = self.interactions.lock().await;
+                    state.poll_cleanup(&self.hub, self.handoff_coordinator.as_deref());
+                    match state.retired.get(&id).map(|record| &record.cleanup) {
+                        None => return true,
+                        Some(ContextCleanupState::Unconfirmed) => return false,
+                        Some(ContextCleanupState::Submitted(receiver)) => Some(receiver.clone()),
+                        Some(ContextCleanupState::Pending) => None,
+                    }
+                };
+                if let Some(mut receiver) = receiver {
+                    // Wait without holding the registry lock; cancellation
+                    // drops only this clone, not the authoritative receiver.
+                    let _ = receiver.wait_for(|result| result.is_some()).await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
             }
-        };
+        })
+        .await
+        .unwrap_or(false);
         Ok(CallToolResult::success(vec![ContentBlock::text(
             json!({
                 "closed": true,
@@ -11207,6 +11269,61 @@ mod tests {
                 && state.expanding_scope.is_empty()
                 && state.refs.is_empty()
         );
+    }
+
+    #[test]
+    fn context_cleanup_retains_intent_across_busy_and_lost_waiter_and_never_fakes_ack() {
+        let principal = AuthenticatedClientPrincipal::new("https://auth.example", "alice").unwrap();
+        let mut state = NorthboundInteractionState::new();
+        let context = state.contexts.open(&principal, "device", 1, 2, 1).unwrap();
+        state
+            .contexts
+            .close(&context.id, &principal, "device")
+            .unwrap();
+        state.retire_context(&context.id);
+        assert_eq!(state.retired.len(), 1);
+        state.poll_cleanup_with(|_| Err(HubCommandError::Busy));
+        assert!(matches!(
+            state.retired[&context.id].cleanup,
+            ContextCleanupState::Pending
+        ));
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        state.poll_cleanup_with(|_| Ok(receiver.clone()));
+        drop(receiver);
+        state.poll_cleanup_with(|_| panic!("must not resubmit"));
+        sender.send(Some(Err(HubCommandError::Busy))).unwrap();
+        state.poll_cleanup_with(|_| panic!("must not submit while harvesting"));
+        assert!(matches!(
+            state.retired[&context.id].cleanup,
+            ContextCleanupState::Pending
+        ));
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        state.poll_cleanup_with(|_| Ok(receiver.clone()));
+        sender.send(Some(Ok(true))).unwrap();
+        drop(sender);
+        state.poll_cleanup_with(|_| panic!("must not resubmit confirmed cleanup"));
+        assert!(state.retired.is_empty());
+
+        let lost = state.contexts.open(&principal, "device", 1, 2, 1).unwrap();
+        state
+            .contexts
+            .close(&lost.id, &principal, "device")
+            .unwrap();
+        state.retire_context(&lost.id);
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        state.poll_cleanup_with(|_| Ok(receiver.clone()));
+        drop(sender);
+        state.poll_cleanup_with(|_| panic!("must not replay unknown delivery"));
+        assert!(matches!(
+            state.retired[&lost.id].cleanup,
+            ContextCleanupState::Unconfirmed
+        ));
+        for index in 0..MAX_TRACKED_INTERACTION_CONTEXTS - 1 {
+            let id = InteractionContextId::parse(&format!("ctx_{index:032x}")).unwrap();
+            state.retire_context(&id);
+        }
+        assert!(!state.has_context_capacity());
+        assert_eq!(state.retired.len(), MAX_TRACKED_INTERACTION_CONTEXTS);
     }
 
     #[test]

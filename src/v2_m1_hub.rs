@@ -435,12 +435,14 @@ enum HubRequest {
     },
     EndBackendSession {
         context_id: String,
-        reply: oneshot::Sender<Result<bool, HubCommandError>>,
+        reply: watch::Sender<Option<Result<bool, HubCommandError>>>,
     },
 }
 
+pub(crate) type BackendCleanupReceiver = watch::Receiver<Option<Result<bool, HubCommandError>>>;
+
 struct BackendSessionEndWaiter {
-    reply: oneshot::Sender<Result<bool, HubCommandError>>,
+    reply: watch::Sender<Option<Result<bool, HubCommandError>>>,
     sent: bool,
 }
 
@@ -1404,13 +1406,13 @@ impl SingleDeviceHub {
                         }
                         HubRequest::EndBackendSession { context_id, reply } => {
                             if backend_session_end_waiters.contains_key(&context_id) {
-                                let _ = reply.send(Err(HubCommandError::Rejected));
+                                let _ = reply.send(Some(Err(HubCommandError::Rejected)));
                                 continue;
                             }
                             // Bound outstanding lifecycle controls as well as
                             // semantic operations. No new execution lane.
                             if backend_session_end_waiters.len() >= MAX_BACKEND_SESSION_END_WAITERS {
-                                let _ = reply.send(Err(HubCommandError::Busy));
+                                let _ = reply.send(Some(Err(HubCommandError::Busy)));
                                 continue;
                             }
                             backend_session_end_waiters.insert(context_id, BackendSessionEndWaiter { reply, sent: false });
@@ -1490,7 +1492,7 @@ impl SingleDeviceHub {
                                     got: "unmatched_backend_session_end_ack",
                                 });
                             };
-                            let _ = waiter.reply.send(Ok(ack.ended));
+                            let _ = waiter.reply.send(Some(Ok(ack.ended)));
                         }
                         AgentToHub::RecoveryAuthorization(authorization) => {
                             let disposition = self
@@ -4401,24 +4403,27 @@ impl HubHandle {
     /// End backend-owned interaction state without creating a semantic device
     /// operation, grant, replay identity, or quarantine transition. Callers must
     /// validate CUMG context ownership before invoking this lifecycle control.
-    pub(crate) async fn end_backend_interaction_session(
+    /// Nonblocking lifecycle admission. A receiver is returned only after
+    /// insertion, and can be retained independently of the HTTP caller.
+    pub(crate) fn try_end_backend_interaction_session(
         &self,
         context_id: String,
-    ) -> Result<bool, HubCommandError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let tx = {
-            let live = self.inner.live.lock().await;
-            live.as_ref()
-                .map(|session| session.command_tx.clone())
-                .ok_or(HubCommandError::AgentOffline)?
-        };
-        tx.send(HubRequest::EndBackendSession {
-            context_id,
-            reply: reply_tx,
-        })
-        .await
-        .map_err(|_| HubCommandError::AgentOffline)?;
-        reply_rx.await.map_err(|_| HubCommandError::SessionClosed)?
+    ) -> Result<BackendCleanupReceiver, HubCommandError> {
+        let (reply, receiver) = watch::channel(None);
+        let live = self
+            .inner
+            .live
+            .try_lock()
+            .map_err(|_| HubCommandError::Busy)?;
+        let session = live.as_ref().ok_or(HubCommandError::AgentOffline)?;
+        session
+            .command_tx
+            .try_send(HubRequest::EndBackendSession { context_id, reply })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => HubCommandError::Busy,
+                mpsc::error::TrySendError::Closed(_) => HubCommandError::AgentOffline,
+            })?;
+        Ok(receiver)
     }
 
     pub async fn cancel(

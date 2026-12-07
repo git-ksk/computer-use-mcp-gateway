@@ -148,6 +148,11 @@ impl fmt::Display for BrowserStagingStartupError {
 
 impl std::error::Error for BrowserStagingStartupError {}
 
+// Preserve the existing eight-context single-owner allowance, while
+// bounding retained records across contexts/principals for each Agent.
+const MAX_AGENT_UPLOAD_RECORDS: usize = 8 * MAX_BROWSER_UPLOAD_FILES;
+const MAX_AGENT_DOWNLOAD_RECORDS: usize = 8 * MAX_BROWSER_DOWNLOAD_FILES;
+
 #[derive(Clone)]
 pub struct BrowserUploadStagingBroker {
     inner: Arc<Mutex<UploadInner>>,
@@ -273,12 +278,13 @@ impl BrowserUploadStagingBroker {
             .inner
             .lock()
             .map_err(|_| BrowserUploadStagingError::Io)?;
-        if inner
-            .records
-            .values()
-            .filter(|record| record.context_id == context_id)
-            .count()
-            >= MAX_BROWSER_UPLOAD_FILES
+        if inner.records.len() >= MAX_AGENT_UPLOAD_RECORDS
+            || inner
+                .records
+                .values()
+                .filter(|record| record.context_id == context_id)
+                .count()
+                >= MAX_BROWSER_UPLOAD_FILES
         {
             return Err(BrowserUploadStagingError::FileLimitExceeded);
         }
@@ -663,7 +669,10 @@ impl BrowserDownloadStagingBroker {
                 .values()
                 .filter(|record| record.context_id == context_id)
                 .count();
-        if active_count >= MAX_BROWSER_DOWNLOAD_FILES {
+        if active_count >= MAX_BROWSER_DOWNLOAD_FILES
+            || inner.pending.len().saturating_add(inner.completed.len())
+                >= MAX_AGENT_DOWNLOAD_RECORDS
+        {
             return Err(BrowserDownloadStagingError::FileLimitExceeded);
         }
         if inner.pending.values().any(|record| {
@@ -1536,6 +1545,39 @@ mod tests {
         broker.cleanup_all().unwrap();
         assert_eq!(broker.pending_len(), 0);
         broker.cleanup_all().unwrap();
+        let _ = fs::remove_dir_all(state);
+    }
+
+    #[test]
+    fn agent_transfer_record_limits_apply_across_distinct_contexts() {
+        let state = root();
+        fs::create_dir_all(&state).unwrap();
+        let upload = BrowserUploadStagingBroker::new(&state).unwrap();
+        let download = BrowserDownloadStagingBroker::new(&state).unwrap();
+        for index in 0..MAX_AGENT_UPLOAD_RECORDS.max(MAX_AGENT_DOWNLOAD_RECORDS) {
+            let context = format!("ctx_{index:032x}");
+            if index < MAX_AGENT_UPLOAD_RECORDS {
+                upload.stage(&context, 1, 1, "one.bin", "YQ==", 1).unwrap();
+            }
+            if index < MAX_AGENT_DOWNLOAD_RECORDS {
+                download
+                    .prepare(&context, 1, 1, "one.bin", 1, false)
+                    .unwrap();
+            }
+        }
+        let fresh = "ctx_ffffffffffffffffffffffffffffffff";
+        assert_eq!(
+            upload.stage(fresh, 1, 1, "one.bin", "YQ==", 1),
+            Err(BrowserUploadStagingError::FileLimitExceeded)
+        );
+        assert_eq!(
+            download.prepare(fresh, 1, 1, "one.bin", 1, false),
+            Err(BrowserDownloadStagingError::FileLimitExceeded)
+        );
+        upload.cleanup_all().unwrap();
+        download.cleanup_all().unwrap();
+        assert!(upload.stage(fresh, 2, 1, "one.bin", "YQ==", 1).is_ok());
+        assert!(download.prepare(fresh, 2, 1, "one.bin", 1, false).is_ok());
         let _ = fs::remove_dir_all(state);
     }
 

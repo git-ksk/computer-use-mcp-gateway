@@ -91,3 +91,13 @@ prove real OS failure injection or end-to-end cleanup-intent delivery.
 Loss of a close/expiry request before Hub inbox insertion and bounded
 cross-context retention under repeated failures remain #437 acceptance
 work; do not claim this increment guarantees all backend cleanup.
+
+Agent-wide staging record limits now additionally cap upload and
+pending/completed download records at 256 each, including retained failed
+deletions across contexts and principals. The existing 32-per-context
+limit remains. At the declared 16 MiB per-file maximum, admitted records
+represent at most 4 GiB per direction; this is a record/admission bound,
+not an OS filesystem quota or a proof of the size of an in-progress
+provider download. Cross-context capacity and cleanup/reuse are tested
+with small fixture files. Actual resource usage under failure remains
+part of #437 acceptance.
