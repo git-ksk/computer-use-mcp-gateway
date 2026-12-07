@@ -4033,6 +4033,17 @@ impl HubHandle {
         &self,
         request: RemoteHandoffRequestKind,
     ) -> Result<RemoteHandoffResponseKind, HubCommandError> {
+        self.handoff_request_guarded(request, None, || Ok(())).await
+    }
+
+    /// The caller may acquire a synchronous selection guard after all async
+    /// preflight/queue waits. Keep it through inbox insertion, not across I/O.
+    pub(crate) async fn handoff_request_guarded<G>(
+        &self,
+        request: RemoteHandoffRequestKind,
+        expected_session: Option<(u64, u64)>,
+        guard: impl FnOnce() -> Result<G, HubCommandError>,
+    ) -> Result<RemoteHandoffResponseKind, HubCommandError> {
         if self.inner.writer_fenced.load(Ordering::Acquire) {
             return Err(HubCommandError::Busy);
         }
@@ -4077,9 +4088,17 @@ impl HubHandle {
         {
             let live = self.inner.live.lock().await;
             let session = live.as_ref().ok_or(HubCommandError::AgentOffline)?;
-            if !session.command_tx.same_channel(&tx) {
+            if !session.command_tx.same_channel(&tx)
+                || expected_session.is_some_and(|(generation, revision)| {
+                    session.generation != generation || session.capability_revision != revision
+                })
+            {
                 return Err(HubCommandError::SessionSuperseded);
             }
+            if self.inner.writer_fenced.load(Ordering::Acquire) {
+                return Err(HubCommandError::Busy);
+            }
+            let _selection_guard = guard()?;
             self.advance_observation_epoch(retire)?;
             permit.send(HubRequest::Handoff {
                 request_id,
@@ -5453,6 +5472,162 @@ mod tests {
             let (outcome, ()) = tokio::join!(call, observe);
             assert!(matches!(outcome, Err(HubCommandError::SessionClosed)));
         }
+        // Exercise the production coordinator and real Hub inbox together.
+        // Force selection capture before a capacity wait, then invalidate,
+        // replace, expire, or supersede it before allowing insertion.
+        use crate::{
+            v2_handoff_coordinator::{
+                HandoffAdmission, HandoffCoordinator, HandoffOperatorCommand,
+                HandoffOperatorControlError, HandoffSessionFence,
+            },
+            v2_m0_trust::AuthenticatedClientPrincipal,
+        };
+        let coordinator = HandoffCoordinator::agent_owned(handle.clone());
+        let principal =
+            AuthenticatedClientPrincipal::new("https://issuer.example", "operator-fixture")
+                .unwrap();
+        let context_id = "ctx_0123456789abcdef0123456789abcdef";
+        let selection_session = Some(HandoffSessionFence {
+            generation: 7,
+            capability_revision: second_backend.revision,
+        });
+        let publish = |ttl| {
+            let command = DeviceCommand::InspectWindowContextual {
+                context_id: context_id.to_owned(),
+                process_id: 12,
+                window_id: 34,
+                query: None,
+                max_elements: 20,
+                max_depth: 5,
+                include_screenshot: false,
+            };
+            let binding = coordinator
+                .prepare_admission(
+                    &principal,
+                    handle.device_id(),
+                    7,
+                    second_backend.revision,
+                    &command,
+                    Some(ttl),
+                )
+                .unwrap();
+            coordinator.publish_admitted_selection(
+                &HandoffAdmission {
+                    binding,
+                    verification: None,
+                    verification_local_to_agent: true,
+                },
+                Some(ttl),
+            );
+        };
+        let epoch = handle.observation_epoch();
+        for case in [
+            "closed",
+            "observed_closed",
+            "replaced",
+            "expired",
+            "superseded",
+            "generation",
+        ] {
+            for _ in 0..4 {
+                submit((7, second_backend.revision)).await.unwrap();
+            }
+            publish(if case == "expired" {
+                Duration::from_millis(300)
+            } else {
+                Duration::from_secs(5)
+            });
+            let admitted = case != "observed_closed";
+            let selection_handle = coordinator
+                .issue_operator_context_handle(admitted, selection_session)
+                .unwrap();
+            let call = coordinator.operator_control_for_context(
+                if admitted {
+                    HandoffOperatorCommand::Begin
+                } else {
+                    HandoffOperatorCommand::RecoverReissue
+                },
+                selection_session,
+                &selection_handle,
+            );
+            tokio::pin!(call);
+            // Poll once into the full inbox's reserve wait, without a timing race.
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(call.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            match case {
+                "closed" | "observed_closed" => coordinator.invalidate_context(context_id),
+                "replaced" => publish(Duration::from_secs(5)),
+                "expired" => tokio::time::sleep(Duration::from_millis(350)).await,
+                "superseded" => {
+                    handle
+                        .inner
+                        .live
+                        .lock()
+                        .await
+                        .as_mut()
+                        .unwrap()
+                        .capability_revision += 1;
+                }
+                "generation" => {
+                    handle.inner.live.lock().await.as_mut().unwrap().generation += 1;
+                }
+                _ => unreachable!(),
+            }
+            for _ in 0..4 {
+                assert!(matches!(
+                    command_rx.try_recv(),
+                    Ok(HubRequest::Execute { .. })
+                ));
+            }
+            let outcome = tokio::time::timeout(Duration::from_secs(2), call)
+                .await
+                .unwrap();
+            if matches!(case, "superseded" | "generation") {
+                assert!(matches!(
+                    outcome,
+                    Err(HandoffOperatorControlError::Runtime(_))
+                ));
+                let mut live = handle.inner.live.lock().await;
+                let live = live.as_mut().unwrap();
+                live.capability_revision = second_backend.revision;
+                live.generation = 7;
+            } else {
+                assert!(
+                    matches!(
+                        outcome,
+                        Err(HandoffOperatorControlError::NoFreshExactWindow)
+                    ),
+                    "{case}"
+                );
+            }
+            assert!(
+                command_rx.try_recv().is_err(),
+                "{case}: no stale operator request may enter the inbox"
+            );
+            assert_eq!(
+                handle.observation_epoch(),
+                epoch,
+                "{case}: refusal must not retire observations"
+            );
+        }
+        // Positive control: a fresh exact selection reaches the same inbox.
+        publish(Duration::from_secs(5));
+        let call = coordinator.operator_control(HandoffOperatorCommand::Begin, selection_session);
+        let observe = async {
+            let request = command_rx.recv().await.unwrap();
+            assert!(matches!(request, HubRequest::Handoff { .. }));
+            assert_eq!(handle.observation_epoch(), epoch + 1);
+            drop(request);
+        };
+        let (outcome, ()) = tokio::join!(call, observe);
+        assert!(matches!(
+            outcome,
+            Err(HandoffOperatorControlError::Runtime(_))
+        ));
+        drop(coordinator);
         drop(handle);
         let _ = std::fs::remove_dir_all(state_dir);
     }

@@ -250,10 +250,13 @@ backend_session_endedをtrueとする。semantic commandを再試行しない。
 Handoffのobserved selectionはremote admission前、admitted selectionは応答後に
 既存northbound context guard内で公開する。後者は同一generation/revision、owner、
 有効期限、scopeを再検証する。close/expiry/generation/revision fenceとscope expansion
-受付は選択を失効させる。遅延allowは終了Contextの選択を復活させず、新しい別Contextの
-選択を上書きしない。remote admission中にguardを保持しない。retirementは
-cancel/quarantine解除に使わない。失効前にoperator controlがselectionを取得した場合の
-selection-to-inbox順序境界は別途確認対象であり、今回の遅延admission試験の証明範囲外。
+受付前に選択を失効させ、受付失敗時も保守的に再選択を要求する。遅延allowは終了Contextの
+選択を復活させず、新しい別Contextの選択を上書きしない。remote admission中にguardを保持しない。
+本番Agent-owned operator controlは非同期Hub preflight/inbox容量待ちの後、既存selection mutex内で
+exact authority・opaque handle・有効期限を再検証して同期的にinbox挿入する。
+live generation/revisionも一致が必要。境界前のclose/差し替えはepochを進めず拒否し、
+既に挿入済みの要求は通常の実行とAgent最終認可に従う。retirementはcancel/quarantine解除に使わない。
+旧managed-runtime bridgeは受入専用であり、この分散順序保証の証拠ではない。
 
 終了したContextのcleanup intentは既存northbound registryで保持し、
 HTTP要求の寿命に依存させない。受付はnonblocking、明示closeのACK待ちは最大30秒。
@@ -293,12 +296,21 @@ provider cleanup待ち中のHTTP caller喪失、別context受付、失効ref拒�
 永続未送信・dispatch前cancel・cleanup後の後続実行を確認。Handoff allowの遅延応答は
 close済み選択を復活させず新Contextのopaque handleを上書きしない。scope expansionも
 両selectionを失効させる。cleanup中のstream喪失ではworker join後に再接続し、ACK喪失の
-終了済みidentityを新generationで再回収することを確認。128件飽和fixtureはpositive ACKでのみ
+終了済みidentityを新generationで再回収することを確認。inbox満杯状態で本番operator controlを
+容量待ちにし、admitted/observed selectionのclose・差し替え・期限切れ・generation/revision変更で
+挿入とepoch更新を拒否、正常選択は挿入することを確認（実Human介入試験ではない）。
+128件飽和fixtureはpositive ACKでのみ
 容量を解放し、100回のupload/download staging反復はrecord数・private directoryを
 ゼロに戻した。実MacのCua 0.19.3既存MCP socketへのlifecycle-only probeで32/32の
 exact inactive end、終了label拒否、冪等な再end、別session非干渉を確認。
-desktop action・本番Gateway更新なし。実機browser transfer統合、process crash/TTLの
-実時間、長期provider RSS、同条件throughputは未測定であり、既知の不具合とは区別する。
+desktop action・本番Gateway更新なし。別の隔離direct-mode Cua 0.19.3プロセスで
+32 warmup後512/2048反復を実測し、exact end・終了label拒否・冪等再end・別session非干渉を確認。
+2048回は8.77秒、4call/cycle中央値1.62ms/p95 15.01ms。RSSはwarmup後30,448KiB、
+256回499,888、1024回528,672、2048回532,240、2秒idle後532,256KiB。
+512回の別試験は404,832KiB。大きな初期増加と終盤鈍化は長期daemon RSSの上限や
+特定leakの証明ではない。#412でprovider互換性・memory診断を追跡。
+実機browser transfer統合（画面lock中）、process crash/TTL実時間、長期daemon RSS、
+同条件throughputは未完了。production daemon再起動・GUI操作・権限変更なし。
 
 
 ## 端末内の共通観測失効

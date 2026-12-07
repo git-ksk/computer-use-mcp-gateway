@@ -3768,6 +3768,14 @@ impl V2NorthboundMcp {
             }
             let inspection = matches!(command, DeviceCommand::InspectWindowContextual { .. });
             let expansion = matches!(command, DeviceCommand::ExpandInteractionScope { .. });
+            // Invalidate before the expansion can enter the Hub inbox.
+            // A rejected expansion conservatively requires a fresh selection.
+            if expansion
+                && let (Some(binding), Some(coordinator)) =
+                    (interaction_binding, self.handoff_coordinator.as_ref())
+            {
+                coordinator.invalidate_context(binding.id.as_str());
+            }
             let remote_handoff = handoff
                 .as_ref()
                 .filter(|admission| admission.verification_local_to_agent)
@@ -3811,9 +3819,6 @@ impl V2NorthboundMcp {
                         // Lost response cannot reopen the old scope. Explicit
                         // close/reopen is required if expansion cannot settle.
                         state.expanding_scope.insert(binding.id.clone());
-                        if let Some(coordinator) = self.handoff_coordinator.as_ref() {
-                            coordinator.invalidate_context(binding.id.as_str());
-                        }
                         state.refs.invalidate_window_refs(&binding.id);
                         state.native_observations.remove(&binding.id);
                         state.browser_bindings.remove(&binding.id);

@@ -331,13 +331,19 @@ Handoff observed selection is published under the existing northbound context
 guard before remote admission, and admitted selection only after rechecking
 the same live generation, capability revision, ownership, lifetime and scope
 under that guard. Close, expiry and generation/revision fences invalidate both
-selections; scope expansion also invalidates window selections at inbox
-insertion. A late allow response cannot recreate a retired selection or
-overwrite a fresh unrelated selection. No lock is held across remote admission.
-Retirement is not a cancellation or quarantine resolution. An operator
-control that has already copied a valid selection before invalidation is a
-separate selection-to-inbox ordering boundary; the late-admission regression
-does not establish that boundary.
+selections; scope expansion invalidates window selections before inbox
+insertion, conservatively requiring a new selection even if admission fails.
+A late allow response cannot recreate a retired selection or overwrite a fresh
+unrelated selection. No lock is held across remote admission.
+For the production Agent-owned operator-control route, after asynchronous Hub
+preflight and inbox-capacity waits, the existing selection mutex protects
+revalidation of the exact selected authority, opaque handle and expiry through
+synchronous inbox insertion. The live session generation/revision must still
+match. Close/replacement before this boundary refuses insertion without
+advancing the observation epoch; a request already inserted retains ordinary
+execution and final Agent authority checks. Retirement is not cancellation or
+quarantine resolution. The legacy acceptance-only managed-runtime bridge is
+not evidence for this distributed ordering guarantee.
 
 Retired contexts now retain cleanup intent in the existing northbound
 registry independently of the originating HTTP request. Pending control
@@ -392,15 +398,28 @@ context close cannot publish either retired selection or replace the new
 context's opaque handles; scope expansion clears both selections. Stream loss
 while cleanup is in-flight waits for that worker before reconnect, then
 resubmits the exact retired identity in the new generation after a lost ACK.
-The 128-entry
-registry saturation fixture releases capacity only after positive ACKs, and
+A full-inbox regression polls production operator-control into a capacity wait,
+then closes/replaces/expires the selection or changes generation/revision.
+Both admitted and observed selection paths refuse without insertion or epoch
+advance; a fresh selection is the positive control. This is an inbox test,
+not a real Human intervention. The 128-entry registry saturation fixture releases capacity only after positive ACKs, and
 100 upload/download staging cycles return record counts and private directories
 to zero. A physical Mac Cua 0.19.3 lifecycle-only probe through its existing
 MCP socket confirmed 32/32 exact inactive ends, ended-label refusal, idempotent
 re-end and an unaffected separate session. No desktop action or production
-Gateway update was made. This is not an integrated physical browser transfer,
-process-crash/TTL duration, long-duration provider RSS or matched throughput
-measurement; these remain acceptance evidence, not established defects.
+Gateway update was made. A separate, short isolated direct-mode Cua 0.19.3
+probe (32 warmups, 512 and 2048 measured cycles in separate processes)
+verified exact end, inactive-label refusal, idempotent re-end and a live
+independent sentinel. The 2048-cycle run took 8.77s, median 1.62ms and p95
+15.01ms per four-call cycle; process RSS was 30,448 KiB after warmup,
+499,888 at 256, 528,672 at 1024 and 532,240 at 2048 (532,256 after 2s idle).
+The 512-cycle run reached 404,832 KiB. Large startup/churn growth, then
+slower growth, is not proof of bounded long-duration daemon RSS or of a
+particular leak. No production daemon restart, GUI action or privilege
+change occurred. Follow #412 for provider-specific compatibility and
+memory diagnosis. Integrated physical browser transfer (console locked),
+process-crash/TTL duration, matched throughput and long-duration daemon
+measurement remain open.
 
 
 ### Shared device observation retirement

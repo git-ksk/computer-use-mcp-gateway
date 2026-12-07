@@ -421,6 +421,17 @@ impl HandoffCoordinator {
         session: Option<HandoffSessionFence>,
         expected_context_handle: Option<&str>,
     ) -> Result<AgentAuthorityRequest, HandoffOperatorControlError> {
+        Ok(self
+            .selected_window(admitted, session, expected_context_handle)?
+            .authority)
+    }
+
+    fn selected_window(
+        &self,
+        admitted: bool,
+        session: Option<HandoffSessionFence>,
+        expected_context_handle: Option<&str>,
+    ) -> Result<SelectedWindowAuthority, HandoffOperatorControlError> {
         let session = session.ok_or(HandoffOperatorControlError::SessionFenceMismatch)?;
         let selections = self
             .selections
@@ -444,7 +455,7 @@ impl HandoffCoordinator {
         {
             return Err(HandoffOperatorControlError::ContextHandleMismatch);
         }
-        Ok(selected.authority.clone())
+        Ok(selected.clone())
     }
 
     pub fn issue_operator_context_handle(
@@ -452,26 +463,9 @@ impl HandoffCoordinator {
         admitted: bool,
         session: Option<HandoffSessionFence>,
     ) -> Result<String, HandoffOperatorControlError> {
-        let session = session.ok_or(HandoffOperatorControlError::SessionFenceMismatch)?;
-        let selections = self
-            .selections
-            .lock()
-            .expect("handoff selection lock poisoned");
-        let selected = if admitted {
-            selections.last_admitted.as_ref()
-        } else {
-            selections.last_observed.as_ref()
-        }
-        .ok_or(HandoffOperatorControlError::NoFreshExactWindow)?;
-        if Instant::now() >= selected.expires_at {
-            return Err(HandoffOperatorControlError::NoFreshExactWindow);
-        }
-        if selected.authority.generation != session.generation
-            || selected.authority.capability_revision != session.capability_revision
-        {
-            return Err(HandoffOperatorControlError::SessionFenceMismatch);
-        }
-        Ok(selected.context_handle.clone())
+        Ok(self
+            .selected_window(admitted, session, None)?
+            .context_handle)
     }
 
     async fn remote_operator_control(
@@ -484,24 +478,12 @@ impl HandoffCoordinator {
             .remote_hub
             .as_ref()
             .ok_or(HandoffOperatorControlError::Unsupported)?;
-        let (command, authority) = match command {
+        let (command, selection_kind) = match command {
             HandoffOperatorCommand::Status => (RemoteHandoffOperatorCommand::Status, None),
-            HandoffOperatorCommand::Begin => (
-                RemoteHandoffOperatorCommand::Begin,
-                Some(remote_authority(&self.selected_authority_for_context(
-                    true,
-                    session,
-                    context_handle,
-                )?)),
-            ),
-            HandoffOperatorCommand::RecoverReissue => (
-                RemoteHandoffOperatorCommand::RecoverReissue,
-                Some(remote_authority(&self.selected_authority_for_context(
-                    false,
-                    session,
-                    context_handle,
-                )?)),
-            ),
+            HandoffOperatorCommand::Begin => (RemoteHandoffOperatorCommand::Begin, Some(true)),
+            HandoffOperatorCommand::RecoverReissue => {
+                (RemoteHandoffOperatorCommand::RecoverReissue, Some(false))
+            }
             HandoffOperatorCommand::RecoverRebind {
                 prior_context_id,
                 prior_generation,
@@ -516,21 +498,12 @@ impl HandoffCoordinator {
                         prior_generation,
                         prior_capability_revision,
                     },
-                    Some(remote_authority(&self.selected_authority_for_context(
-                        false,
-                        session,
-                        context_handle,
-                    )?)),
+                    Some(false),
                 )
             }
-            HandoffOperatorCommand::RebindLive => (
-                RemoteHandoffOperatorCommand::RebindLive,
-                Some(remote_authority(&self.selected_authority_for_context(
-                    false,
-                    session,
-                    context_handle,
-                )?)),
-            ),
+            HandoffOperatorCommand::RebindLive => {
+                (RemoteHandoffOperatorCommand::RebindLive, Some(false))
+            }
             HandoffOperatorCommand::AbandonExpiredRecovery { expected_epoch } => (
                 RemoteHandoffOperatorCommand::AbandonExpiredRecovery { expected_epoch },
                 None,
@@ -542,8 +515,46 @@ impl HandoffCoordinator {
                 (RemoteHandoffOperatorCommand::CancelBeforeHuman, None)
             }
         };
+        let selection = selection_kind
+            .map(|admitted| self.selected_window(admitted, session, context_handle))
+            .transpose()?;
+        let authority = selection
+            .as_ref()
+            .map(|selected| remote_authority(&selected.authority));
+        let expected_session = selection.as_ref().map(|selected| {
+            (
+                selected.authority.generation,
+                selected.authority.capability_revision,
+            )
+        });
         let response = hub
-            .handoff_request(RemoteHandoffRequestKind::Operator { command, authority })
+            .handoff_request_guarded(
+                RemoteHandoffRequestKind::Operator { command, authority },
+                expected_session,
+                || {
+                    let Some((admitted, original)) = selection_kind.zip(selection.as_ref()) else {
+                        return Ok(None);
+                    };
+                    let guard = self
+                        .selections
+                        .lock()
+                        .expect("handoff selection lock poisoned");
+                    let current = if admitted {
+                        guard.last_admitted.as_ref()
+                    } else {
+                        guard.last_observed.as_ref()
+                    };
+                    if !current.is_some_and(|current| {
+                        current.context_handle == original.context_handle
+                            && current.authority == original.authority
+                            && Instant::now() < current.expires_at
+                    }) {
+                        return Err(HubCommandError::Rejected);
+                    }
+                    // The guard stays held until the Hub inserts the exact request.
+                    Ok(Some(guard))
+                },
+            )
             .await
             .map_err(|error| match error {
                 HubCommandError::AgentOffline
@@ -552,6 +563,9 @@ impl HandoffCoordinator {
                     HandoffOperatorControlError::Runtime(HandoffControlError::Unavailable)
                 }
                 HubCommandError::Busy => HandoffOperatorControlError::AgentNotIdle,
+                HubCommandError::Rejected if selection.is_some() => {
+                    HandoffOperatorControlError::NoFreshExactWindow
+                }
                 HubCommandError::DeviceIndeterminate { .. } => {
                     HandoffOperatorControlError::DeviceQuarantined
                 }
