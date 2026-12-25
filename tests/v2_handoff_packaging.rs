@@ -137,8 +137,9 @@ fn single_mac_upgrade_rejects_conflicting_launchd_families_and_retires_alternate
     assert!(upgrade.contains("conflicting_launchd_topology"));
     assert!(guard.contains("com.github.git-ksk.cumg-v2-hub"));
     assert!(guard.contains("com.github.git-ksk.cumg-v2-agent"));
-    assert!(guard.contains("com.sawadakousuke.cumg-v2-hub"));
-    assert!(guard.contains("com.sawadakousuke.cumg-v2-agent"));
+    assert!(guard.contains("pwd.getpwuid"));
+    assert!(upgrade.contains("legacy-gateway-label"));
+    assert!(guard.contains("legacy_launchd_loaded_profile_unverified"));
     assert!(guard.contains("conflicting_launchd_labels"));
     assert!(guard.contains("mixed_launchd_families"));
     assert!(guard.contains("alternate_launchd_disable_failed"));

@@ -19,6 +19,8 @@ import tempfile
 import time
 from typing import Iterator, Sequence
 
+from v2_launchd_topology_guard import GuardError, conflicting_loaded_services
+
 BACKUP_MANIFEST = "backup-manifest.json"
 BACKUP_SCHEMA_VERSION = 1
 STAGE_MARKER = "restore-stage.json"
@@ -51,12 +53,6 @@ PLISTS = {
     "com.github.git-ksk.cumg-v2-hub": "com.github.git-ksk.cumg-v2-hub.plist",
     "com.github.git-ksk.cumg-v2-agent": "com.github.git-ksk.cumg-v2-agent.plist",
 }
-CONFLICTING_LABELS = (
-    *LABELS,
-    "com.sawadakousuke.cumg-v2-hub",
-    "com.sawadakousuke.cumg-v2-agent",
-    "com.sawadakousuke.computer-use-mcp-gateway",
-)
 HUB_DURABLE_FILES = {"recovery-public-key.p256", "recovery-webauthn-verifier.json"}
 AGENT_DURABLE_FILES = {
     "recovery-challenge.json",
@@ -264,19 +260,16 @@ def _ensure_macos() -> None:
 def _default_domain() -> str:
     return f"gui/{os.getuid()}"
 
-def _service_loaded(label: str, domain: str, runner=subprocess.run) -> bool:
-    result = runner(
-        ["launchctl", "print", f"{domain}/{label}"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
-    return result.returncode == 0
-
 def require_services_stopped(domain: str, runner=subprocess.run) -> None:
-    for label in CONFLICTING_LABELS:
-        if _service_loaded(label, domain, runner=runner):
-            _fail("effectful_service_loaded")
+    try:
+        loaded = conflicting_loaded_services(
+            domain, "/bin/launchctl", additional_labels=LABELS, runner=runner,
+        )
+    except GuardError as exc:
+        _fail("effectful_service_loaded" if exc.reason == "unverified_legacy_launchd_service" else exc.reason)
+    if loaded:
+        _fail("effectful_service_loaded")
+
 
 def _read_authority(directory: Path) -> dict[str, object]:
     _lstat_directory(directory, private=True)

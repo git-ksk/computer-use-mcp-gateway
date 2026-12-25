@@ -13,10 +13,14 @@ SPEC = importlib.util.spec_from_file_location("v2_mutation_authority_preflight",
 assert SPEC and SPEC.loader
 mod = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = mod
-SPEC.loader.exec_module(mod)
+sys.path.insert(0, str(SCRIPT.parent))
+try:
+    SPEC.loader.exec_module(mod)
+finally:
+    sys.path.pop(0)
 
 DOMAIN = "gui/501"
-LEGACY = mod.LEGACY_LABEL
+LEGACY = "com.profile-user.computer-use-mcp-gateway"
 AGENT = "com.github.git-ksk.cumg-v2-agent"
 
 
@@ -144,8 +148,8 @@ class MutationAuthorityPreflightTests(unittest.TestCase):
         with self.assertRaises(mod.PreflightError) as raised:
             self.inspect((LEGACY, AGENT))
         self.assertEqual(raised.exception.reason, "shared_mutation_authority_missing")
-        self.assertIn("legacy_label=", raised.exception.details)
-        self.assertIn("agent_label=", raised.exception.details)
+        self.assertEqual(raised.exception.details, "roles=gateway,agent")
+        self.assertNotIn(LEGACY, raised.exception.details)
 
     def test_mismatched_authority_domains_are_refused(self):
         other = self.root / "other-authority"

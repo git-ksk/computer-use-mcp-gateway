@@ -98,6 +98,8 @@ single-Mac maintenance は明示的な one-shot に限定します。upgrade/rec
 
 upgrade 前には wrapper と `v2-single-mac-upgrade.sh` の両方が current GUI launchd domain から known current/legacy CUMG maintenance label を検査します。wrapper 自身の exact current label 以外に loaded job があれば `stale_maintenance_jobs` で拒否し、active job は自動停止しません。privacy-bounded な state/runs/last-exit の確認には `scripts/v2_launchd_maintenance_job.py inspect` を使います。stale job が running でないことを確認した後だけ `cleanup-stale` で bootout し、matching private temporary plist のみ削除できます。matching maintenance job が active の間は cleanup 自体を拒否します。
 
+導入済み Hub/Agent のラベルは変更しません。旧サービスのラベルは、リポジトリ設定やシェルのユーザー名ではなく、対象 GUI UID に OS が登録しているローカル短縮名から導出します。改名後も旧 LaunchAgents が残る場合のみ、ローカルの実行環境に `CUMG_LEGACY_LAUNCHD_ACCOUNT` を設定できます。検証済みの旧 Gateway を個別に指定するには `CUMG_V1_GATEWAY_LABEL` を使います。上書き指定は対象ユーザーの役割別 plist と実行ファイルに一致し、読み込み済みなら launchd 上のプロファイルと実行ファイルにも一致する場合だけ有効です。未検証の旧サービス、サービスのラベル系統の競合、一覧取得失敗時は代替サービスを停止する前に拒否します。ローカルの値を共有設定や Issue に記載しないでください。サービスのラベル変更は自動では行いません。
+
 signing は exact 40-hex `CUMG_V2_MACOS_CODESIGN_FINGERPRINT` を優先します。display-name の `CUMG_V2_MACOS_CODESIGN_IDENTITY` は、valid certificate が exactly one に解決できる場合だけ compatibility fallback として使えます。選択 certificate の exact Team ID を **sign 前に** 検証し、sign 後も stable identifier / Team-ID designated requirement を再検証します。ad-hoc fallback はありません。
 
 成功する upgrade の順序は次です。

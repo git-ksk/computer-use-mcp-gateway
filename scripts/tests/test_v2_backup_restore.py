@@ -6,8 +6,10 @@ import os
 from pathlib import Path
 import plistlib
 import shutil
+import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -16,10 +18,37 @@ SPEC = importlib.util.spec_from_file_location("v2_backup_restore", SCRIPT)
 mod = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 sys.modules[SPEC.name] = mod
-SPEC.loader.exec_module(mod)
+sys.path.insert(0, str(SCRIPT.parent))
+try:
+    SPEC.loader.exec_module(mod)
+    import v2_launchd_topology_guard as guard
+finally:
+    sys.path.pop(0)
 
 CUMG_COMMIT = "a" * 40
 HANDOFF_COMMIT = "b" * 40
+
+
+class LaunchdBackupFenceTests(unittest.TestCase):
+    def test_unverified_old_or_current_writers_stop_backup_and_activation(self):
+        domain = "gui/501"
+        for label in (
+            "com.github.git-ksk.cumg-v2-grant-signer",
+            "com.profile-user.cumg-v2-hub",
+            "com.profile-user.computer-use-mcp-gateway",
+            "com.previous-user.cumg-v2-agent",
+        ):
+            with self.subTest(label=label):
+                account = SimpleNamespace(pw_uid=501, pw_name="profile-user", pw_dir="/home/profile-user")
+                identity = guard.resolve_identity(domain, account_lookup=lambda uid: account)
+
+                def runner(argv, **kwargs):
+                    self.assertEqual(argv[:3], ["/bin/launchctl", "print", domain])
+                    return subprocess.CompletedProcess(argv, 0, f"services = {{\n0 - {label}\n}}\n".encode())
+
+                with mock.patch.object(guard, "_environment_identity", return_value=identity):
+                    with self.assertRaisesRegex(mod.BackupRestoreError, "effectful_service_loaded"):
+                        mod.require_services_stopped(domain, runner=runner)
 
 
 class BackupRestoreTests(unittest.TestCase):
