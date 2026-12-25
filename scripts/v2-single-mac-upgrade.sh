@@ -28,7 +28,8 @@ Environment overrides:
   CUMG_V2_EXPECTED_HANDOFF_COMMIT source mode only
   CUMG_V2_CARGO_BUILD_JOBS   source mode only; default 2
   CUMG_V2_MIN_BUILD_FREE_MIB source mode only; default 6144
-  CUMG_V1_GATEWAY_LABEL      default: com.sawadakousuke.computer-use-mcp-gateway
+  CUMG_V1_GATEWAY_LABEL      optional, verified override for old local Gateway label
+  CUMG_LEGACY_LAUNCHD_ACCOUNT  optional, verified legacy short name after a Mac account rename
 USAGE
 }
 
@@ -157,7 +158,6 @@ MUTATION_AUTHORITY_DIR="$ROOT/mutation-authority"
 HUB_LABEL="${CUMG_V2_HUB_LABEL:-com.github.git-ksk.cumg-v2-hub}"
 AGENT_LABEL="${CUMG_V2_AGENT_LABEL:-com.github.git-ksk.cumg-v2-agent}"
 SIGNER_LABEL="${CUMG_V2_SIGNER_LABEL:-com.github.git-ksk.cumg-v2-grant-signer}"
-LEGACY_GATEWAY_LABEL="${CUMG_V1_GATEWAY_LABEL:-com.sawadakousuke.computer-use-mcp-gateway}"
 EXTERNAL_SIGNER="${CUMG_V2_EXTERNAL_SIGNER:-1}"
 EXPECTED_CUA_VERSION="${CUMG_V2_EXPECTED_CUA_VERSION:-}"
 MACOS_CODESIGN_FINGERPRINT="${CUMG_V2_MACOS_CODESIGN_FINGERPRINT:-}"
@@ -284,6 +284,8 @@ python3 "$MAINTENANCE_JOB_GUARD" "${MAINTENANCE_GUARD_ARGS[@]}" || exit 2
 [[ -x "$BIN_DIR/v2_maint" ]] || { echo "REFUSED reason=installed_maint_missing" >&2; exit 2; }
 [[ -d "$HUB_STATE" && -d "$AGENT_STATE" ]] || { echo "REFUSED reason=state_directory_missing" >&2; exit 2; }
 [[ -f "$HUB_PLIST" && -f "$AGENT_PLIST" ]] || { echo "REFUSED reason=launchd_profile_missing" >&2; exit 2; }
+LEGACY_GATEWAY_LABEL="$(python3 "$LAUNCHD_TOPOLOGY_GUARD" legacy-gateway-label \
+  --domain "$DOMAIN" --launchctl "$LAUNCHCTL_BIN")" || exit 2
 LEGACY_GATEWAY_PLIST="$HOME/Library/LaunchAgents/$LEGACY_GATEWAY_LABEL.plist"
 MUTATION_AUTHORITY_PREFLIGHT="$SUPPORT_ROOT/v2_mutation_authority_preflight.py"
 [[ -f "$MUTATION_AUTHORITY_PREFLIGHT" && ! -L "$MUTATION_AUTHORITY_PREFLIGHT" ]] || {

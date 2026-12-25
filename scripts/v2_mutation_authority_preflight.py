@@ -21,9 +21,16 @@ import sys
 from dataclasses import dataclass
 from typing import Callable, Iterable, Sequence
 
+from v2_launchd_topology_guard import (
+    GuardError,
+    LEGACY_ENV,
+    V1_ENV,
+    resolve_identity,
+    reviewed_gateway_label,
+)
+
 DOMAIN_RE = re.compile(r"^gui/[0-9]{1,10}$")
 LABEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
-LEGACY_LABEL = "com.sawadakousuke.computer-use-mcp-gateway"
 STATE_FILE = "mutation-authority.json"
 LOCK_FILE = "mutation-authority.lock"
 MAX_STATE_BYTES = 1024
@@ -228,7 +235,7 @@ def inspect_coexistence(
         if allow_v2_uninitialized and legacy_loaded:
             raise PreflightError(
                 "legacy_gateway_unfenced",
-                f"legacy_label={legacy_label} agent_label={agent_label}",
+                "roles=gateway,agent",
             )
         raise PreflightError(
             "mutation_authority_missing",
@@ -252,7 +259,7 @@ def inspect_coexistence(
     if legacy.authority_dir is None:
         raise PreflightError(
             "shared_mutation_authority_missing",
-            f"legacy_label={legacy_label} agent_label={agent_label}",
+            "roles=gateway,agent",
         )
     try:
         legacy_authority = legacy.authority_dir.resolve(strict=True)
@@ -261,7 +268,7 @@ def inspect_coexistence(
     if legacy_authority != agent_authority:
         raise PreflightError(
             "shared_mutation_authority_mismatch",
-            f"legacy_label={legacy_label} agent_label={agent_label}",
+            "roles=gateway,agent",
         )
     state = inspect_authority(agent_authority)
     return True, True, True, agent_authority, state
@@ -271,7 +278,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="CUMG V1/V2 mutation-authority preflight")
     parser.add_argument("--domain", required=True)
     parser.add_argument("--launchctl", required=True)
-    parser.add_argument("--legacy-label", default=LEGACY_LABEL)
+    parser.add_argument("--legacy-label")
     parser.add_argument("--agent-label", required=True)
     parser.add_argument("--legacy-plist", type=pathlib.Path, required=True)
     parser.add_argument("--agent-plist", type=pathlib.Path, required=True)
@@ -289,10 +296,18 @@ def main(argv: Iterable[str] | None = None) -> int:
         launchctl = pathlib.Path(args.launchctl)
         if not launchctl.is_absolute() or not launchctl.is_file() or not os.access(launchctl, os.X_OK):
             raise PreflightError("launchctl_unavailable")
+        identity = resolve_identity(
+            args.domain, legacy_account=os.environ.get(LEGACY_ENV),
+            gateway_override=args.legacy_label or os.environ.get(V1_ENV),
+        )
+        legacy_label = reviewed_gateway_label(args.domain, str(launchctl), identity=identity)
+        if (profile := identity.override_profiles.get(legacy_label)) is not None:
+            if str(args.legacy_plist) != profile[0]:
+                raise PreflightError("legacy_launchd_profile_unverified", "role=gateway")
         legacy, agent, shared, authority, state = inspect_coexistence(
             domain=args.domain,
             launchctl=str(launchctl),
-            legacy_label=args.legacy_label,
+            legacy_label=legacy_label,
             agent_label=args.agent_label,
             legacy_plist=args.legacy_plist,
             agent_plist=args.agent_plist,
@@ -310,7 +325,7 @@ def main(argv: Iterable[str] | None = None) -> int:
             parts.append("migration=required")
         print(" ".join(parts))
         return 0
-    except PreflightError as error:
+    except (GuardError, PreflightError) as error:
         suffix = f" {error.details}" if error.details else ""
         print(f"REFUSED reason={error.reason}{suffix}", file=sys.stderr)
         return 2
