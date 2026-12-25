@@ -30,7 +30,7 @@ The implementation covers:
 
 Command:
 
-    CUMG_V2_EXECUTION_BUDGET_E2E_ACK=1     CUMG_V2_CUA_COMMAND=/Users/sawadakousuke/.local/bin/cua-driver     cargo test --locked       v2_m1_backend::tests::real_cua_paced_type_text_execution_budget_acceptance       --lib -- --ignored --exact --nocapture
+    CUMG_V2_EXECUTION_BUDGET_E2E_ACK=1     CUMG_V2_CUA_COMMAND="$HOME/.local/bin/cua-driver"     cargo test --locked       v2_m1_backend::tests::real_cua_paced_type_text_execution_budget_acceptance       --lib -- --ignored --exact --nocapture
 
 Environment:
 

@@ -4121,6 +4121,17 @@ No elements found
         let _ = fs::remove_dir_all(state);
     }
 
+    fn real_cua_acceptance_command() -> String {
+        std::env::var("CUMG_V2_CUA_COMMAND").unwrap_or_else(|_| {
+            let home = std::env::var("HOME")
+                .expect("set CUMG_V2_CUA_COMMAND explicitly when HOME is unavailable");
+            Path::new(&home)
+                .join(".local/bin/cua-driver")
+                .to_string_lossy()
+                .into_owned()
+        })
+    }
+
     #[tokio::test]
     #[ignore = "trusted-mac real-Cua browser transfer acceptance"]
     async fn real_cua_browser_transfer_acceptance() {
@@ -4135,8 +4146,7 @@ No elements found
             Ok("1"),
             "explicit trusted-Mac acknowledgement required"
         );
-        let command = std::env::var("CUMG_V2_CUA_COMMAND")
-            .unwrap_or_else(|_| "/Users/sawadakousuke/.local/bin/cua-driver".into());
+        let command = real_cua_acceptance_command();
         let target = std::env::var("CUMG_V2_BROWSER_TARGET_ID").unwrap();
         let tab = std::env::var("CUMG_V2_BROWSER_TAB_ID").unwrap();
         let upload_ref = std::env::var("CUMG_V2_BROWSER_UPLOAD_REF").unwrap();
@@ -4280,8 +4290,7 @@ No elements found
             Ok("1"),
             "explicit trusted-Mac acknowledgement required"
         );
-        let command = std::env::var("CUMG_V2_CUA_COMMAND")
-            .unwrap_or_else(|_| "/Users/sawadakousuke/.local/bin/cua-driver".into());
+        let command = real_cua_acceptance_command();
         let process_id: u32 = std::env::var("CUMG_V2_ISSUE47_BROWSER_PID")
             .expect("CUMG_V2_ISSUE47_BROWSER_PID is required")
             .parse()
@@ -4617,8 +4626,7 @@ No elements found
             Ok("1"),
             "explicit trusted-Mac acknowledgement required"
         );
-        let command = std::env::var("CUMG_V2_CUA_COMMAND")
-            .unwrap_or_else(|_| "/Users/sawadakousuke/.local/bin/cua-driver".into());
+        let command = real_cua_acceptance_command();
         let context = format!("ctx_{:032x}", rand::random::<u128>());
         let adapter = CuaMcpAdapter::new(
             command,
@@ -4814,8 +4822,7 @@ No elements found
             Ok("1"),
             "explicit trusted-Mac acknowledgement required"
         );
-        let command = std::env::var("CUMG_V2_CUA_COMMAND")
-            .unwrap_or_else(|_| "/Users/sawadakousuke/.local/bin/cua-driver".into());
+        let command = real_cua_acceptance_command();
         let context = format!("ctx_{:032x}", rand::random::<u128>());
         let adapter = CuaMcpAdapter::new(
             command,
